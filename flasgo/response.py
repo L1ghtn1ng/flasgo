@@ -60,11 +60,11 @@ class ResponseHeaders(dict[str, str]):
         return merged
 
     @override
-    def get(self, key: str, default: Any = None, /) -> Any:  # ty: ignore[invalid-method-override]
+    def get(self, key: str, default: Any = None, /) -> Any:  # ty: ignore[incompatible-method-override]
         return super().get(key.lower(), default)
 
     @override
-    def pop(self, key: str, /, *default: Any) -> Any:  # ty: ignore[invalid-method-override]
+    def pop(self, key: str, /, *default: Any) -> Any:  # ty: ignore[incompatible-method-override]
         return super().pop(key.lower(), *default)
 
     @override

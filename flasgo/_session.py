@@ -87,7 +87,7 @@ class Session(MutableMapping[str, Any]):
         return key in self.data
 
     @override
-    def get(self, key: str, default: Any = None) -> Any:  # ty: ignore[invalid-method-override]
+    def get(self, key: str, default: Any = None) -> Any:  # ty: ignore[incompatible-method-override]
         return self.data.get(key, default)
 
     @override
