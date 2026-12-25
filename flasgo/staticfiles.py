@@ -17,6 +17,7 @@ from .types import Send
 
 _STREAM_CHUNK_SIZE = 64 * 1024
 _MAX_CHECKED_SIZE = 1024 * 1024
+_UTF8 = "; charset=utf-8"
 # Where HTML, CSS, and XML files name their encoding.
 # A tag ends at the first ">" outside a quoted value, and only a quote right after "=" opens such a value.
 _META_TAG = re.compile(rb"""<meta[\s/](?:[^>=]++|=\s*+(?:"[^"]*+"?|'[^']*+'?|[^\s>]*+))*+""", re.IGNORECASE)
@@ -32,8 +33,10 @@ def _read_static_chunk(handle: BinaryIO, limit: int) -> bytes:
     return handle.read(min(limit, _STREAM_CHUNK_SIZE))
 
 
-def _open_and_read_first_chunk(path: Path) -> tuple[BinaryIO | None, os.stat_result, bytes]:
+def _open_and_read_first_chunk(path: Path, checked: os.stat_result | None) -> tuple[BinaryIO | None, os.stat_result, bytes, bool]:
     """Open a file, stat that handle, and read its first chunk. Blocking; run it in a worker thread.
+
+    ``checked`` is the version of the file that was found to be UTF-8, if any. The last item tells whether this one is not.
 
     A file that fits in one chunk is closed here and returned without a handle. That spares small assets one
     worker-thread round trip each for reading and closing.
@@ -41,20 +44,24 @@ def _open_and_read_first_chunk(path: Path) -> tuple[BinaryIO | None, os.stat_res
     handle = _open_static_file(path)
     try:
         stat = os.fstat(handle.fileno())
+        not_utf8 = False
+        if checked is not None and _etag(checked) != _etag(stat):  # Replaced meanwhile.
+            not_utf8 = not _content_is_utf8(handle, stat.st_size)
+            handle.seek(0)
         chunk = _read_static_chunk(handle, stat.st_size)
     except BaseException:
         handle.close()
         raise
     if len(chunk) == stat.st_size:
         handle.close()
-        return None, stat, chunk
-    return handle, stat, chunk
+        return None, stat, chunk, not_utf8
+    return handle, stat, chunk, not_utf8
 
 
 class StaticFileResponse(Response):
     """Stream a contained static file without buffering it on the event loop."""
 
-    __slots__ = ("_path", "_size")
+    __slots__ = ("_checked", "_path", "_size")
 
     def __init__(
         self,
@@ -63,7 +70,9 @@ class StaticFileResponse(Response):
         *,
         headers: dict[str, str],
         content_type: str,
+        checked: os.stat_result | None = None,
     ) -> None:
+        self._checked = checked
         self._path = path
         self._size = size
         super().__init__(
@@ -88,12 +97,14 @@ class StaticFileResponse(Response):
         handle: BinaryIO | None = None
         chunk = b""
         if not head_only:
-            handle, stat, chunk = await asyncio.to_thread(_open_and_read_first_chunk, self._path)
+            handle, stat, chunk, not_utf8 = await asyncio.to_thread(_open_and_read_first_chunk, self._path, self._checked)
         try:
             if not head_only:
                 self._size = stat.st_size
                 self.headers["etag"] = _etag(stat)
                 self.headers["last-modified"] = _http_date(stat.st_mtime)
+                if not_utf8:
+                    self.headers["content-type"] = self.headers["content-type"].removesuffix(_UTF8)
             self.prepare()
             raw_headers = [(key.encode("latin-1"), value.encode("latin-1")) for key, value in self.headers.items()]
             raw_headers.extend((b"set-cookie", cookie.encode("latin-1")) for cookie in self.cookies)
@@ -184,7 +195,7 @@ async def build_static_response(
         # download, so serve the archive itself.
         content_type, encoding = _ARCHIVE_CONTENT_TYPES.get(encoding, "application/octet-stream"), None
     if is_utf8:
-        content_type = f"{content_type}; charset=utf-8"  # Without it, browsers fall back to an older encoding.
+        content_type = f"{content_type}{_UTF8}"  # Without it, browsers fall back to an older encoding.
     headers = {"cache-control": cache_control, "etag": etag, "last-modified": last_modified}
     if encoding:
         headers["content-encoding"] = encoding
@@ -193,6 +204,7 @@ async def build_static_response(
         stat.st_size,
         headers=headers,
         content_type=content_type or "application/octet-stream",
+        checked=stat if is_utf8 else None,
     )
 
 
@@ -215,14 +227,21 @@ def _locate_static_file(directory: StaticDirectory, relative: PurePosixPath, is_
 
 @lru_cache(maxsize=4096)
 def _is_utf8(path: Path, modified: int, size: int) -> bool:
-    """Return whether a text file is certainly UTF-8. ``modified`` and ``size`` identify its version in the cache.
+    """Return whether a text file is certainly UTF-8. ``modified`` and ``size`` identify its version in the cache."""
+    if size > _MAX_CHECKED_SIZE:
+        return False  # Without opening it.
+    with path.open("rb") as file:
+        return _content_is_utf8(file, size)
+
+
+def _content_is_utf8(file: BinaryIO, size: int) -> bool:
+    """Return whether an open text file is certainly UTF-8.
 
     When in doubt it is not, because the header has priority over what the file declares and what the browser detects.
     """
     if size > _MAX_CHECKED_SIZE:
         return False
-    with path.open("rb") as file:
-        content = file.read(_MAX_CHECKED_SIZE)
+    content = file.read(_MAX_CHECKED_SIZE)
     if b"\x1b" in content or b"\0" in content:
         return False  # Bytes of ISO-2022-JP or UTF-16, which are valid UTF-8 too.
     # All of them, because the first may be in a comment.

@@ -46,7 +46,8 @@
 - Rate limits and failure throttling count an IPv6 client by its /64 network, and IPv4 addresses embedded in IPv6 as
   IPv4. `max_keys` of `RateLimiter` and `RedisRateLimiter` now applies to each scope instead of to all of them together.
   While processes with 0.12 and this version share a Redis database, and for one window after that, they do not see everything
-  that the other one counted: an IPv6 client can get up to twice its quota, and `max_keys` is counted separately.
+  that the other one counted, so a client can get more than its quota: 0.12 still gives each IPv6 address one of its own, and
+  neither version sees what the other one counted for an IPv6 client. `max_keys` is counted separately.
 - Request JSON containing an unpaired surrogate, such as `"\ud800"`, is rejected with `400` (close code `1007` on a
   WebSocket).
 - Request JSON with a number out of range, such as `1e999`, or nested more than 128 levels deep is rejected with `400` too.
@@ -100,7 +101,7 @@
     request fails. `flasgo check` reports it too. Apply `authorize()` to the endpoint instead.
   - `authorize()` on a `before_request` hook, which looks as if it protects the whole application. It fails in the same way.
     Authorize the endpoints, or register them on a `Blueprint` with `permissions=[...]`. The same goes for `after_request` hooks,
-    error handlers, authentication backends, and permission functions.
+    error handlers, authentication backends, and permissions.
   - `Blueprint(backend=...)` with a route that has no permission. `register_blueprint()` raises `ValueError`. Add
     `permissions=[IsAuthenticated()]`, authorize the route, or register it with `public=True`. A nested blueprint needs
     `backend=...` next to its `permissions`, because it does not take over the backend of its parent.
@@ -130,7 +131,7 @@
 - Routes with `{braces}`, and routes added to a blueprint that is already registered, cause a `RuntimeWarning`.
 - Static text files that are UTF-8 are sent with `charset=utf-8`. As before, there is no charset for files that are not, that name
   another encoding themselves, as in `<meta charset="windows-1252">`, that are compressed, or that are larger than 1 MiB. To find
-  out, the first request for each version of a text file reads it, even a `HEAD` request.
+  out, the first request for each version of an uncompressed text file of up to 1 MiB reads it, even a `HEAD` request.
 - Several routes for one path can share a name, so `url_for("login")` works with separate `GET` and `POST` routes.
 - `abort()` before `accept()` refuses a WebSocket with that status. It was logged as an error and sent as `500`.
 - Response headers in the test client are case-insensitive.

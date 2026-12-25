@@ -200,8 +200,9 @@ class RateLimiter:
                         self._bucket_starts.pop(bucket_key, None)
                         if (inherited := earlier.get(bucket_key)) is not None:
                             self._bucket_starts[bucket_key] = self._handed_over[network_bucket(bucket_key)] = inherited[1]
-                    request_times.append(now)
                     kept_until = self._handed_over.get(bucket_key)
+                    # After those handed over, even if the clock has not moved, because it does not count for those clients.
+                    request_times.append(now if kept_until is None or kept_until < now else math.nextafter(kept_until, math.inf))
                     kept = 0 if kept_until is None else bisect_right(request_times, kept_until)
                     while len(request_times) - kept > limits[bucket_key]:
                         del request_times[kept]

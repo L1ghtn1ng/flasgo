@@ -10,6 +10,7 @@ from contextlib import suppress
 from contextvars import Context, copy_context
 from dataclasses import dataclass
 from functools import partial
+from inspect import isasyncgen
 from typing import Any, cast, override
 
 from ._request import Request
@@ -96,7 +97,7 @@ class StreamingResponse(Response):
         self._closed = False
         self._cleanup_deadline: float | None = None
         self._waits_for_cleanup = False
-        self._source: AsyncIterator[Any] | None = None
+        self._source: AsyncIterator[Any] | _SourceDriver | None = None
         self._final_message_started = False
         self._disconnected_before_final = False
         self._metrics_outcome = "producer_failure"
@@ -486,16 +487,16 @@ class _SourceDriver:
     """Step an async iterator from one task, so that waiting for its next item can time out without cancelling it.
 
     A task per step would break anything in the source that spans a ``yield``: ``asyncio.timeout``, task groups, and context
-    variables. The source runs only while an item is wanted.
+    variables. The source runs only while an item is wanted. It is closed in that task too, but not before :meth:`aclose`: the
+    response calls that as part of its cleanup, which limits how long it takes and how many run at once.
     """
 
-    def __init__(self, source: AsyncIterator[Any], *, cleanup_timeout: float) -> None:
+    def __init__(self, source: AsyncIterator[Any]) -> None:
         self._source = source
-        self._cleanup_timeout = cleanup_timeout
         self._wanted = asyncio.Event()
         self._item: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._task: asyncio.Task[None] | None = None
-        self._closing = False
+        self._closing = asyncio.Event()
         self._ended = False
 
     def next(self) -> asyncio.Future[Any]:
@@ -509,19 +510,12 @@ class _SourceDriver:
 
     async def aclose(self) -> None:
         """Stop the source and wait for its cleanup."""
-        self._closing = True
+        self._closing.set()
         if self._task is None:
             await _close_source(self._source)
             return
-        if self._ended:
-            # It is only closing the source now, which may take a moment.
-            try:
-                await asyncio.wait({self._task}, timeout=self._cleanup_timeout)
-            except asyncio.CancelledError:
-                self._task.cancel()
-                self._task.add_done_callback(_consume_detached_cleanup_task)
-                raise
-        self._task.cancel()
+        if not self._ended:  # Otherwise it only closes the source now.
+            self._task.cancel()
         try:
             await self._task
         except asyncio.CancelledError:
@@ -535,7 +529,7 @@ class _SourceDriver:
         try:
             await self._forward_items()
         except BaseException as exc:
-            if self._closing:
+            if self._closing.is_set():
                 if not isinstance(exc, asyncio.CancelledError):
                     raise
             else:
@@ -548,6 +542,8 @@ class _SourceDriver:
                     failure.__cause__ = exc
                     exc = failure
                 self._item.set_exception(exc)
+                if not isasyncgen(self._source):  # Nothing is left to close in a generator that ended.
+                    await self._closing.wait()
         finally:
             await _close_source(self._source)
 
@@ -558,14 +554,14 @@ class _SourceDriver:
                 try:
                     await self._wanted.wait()
                 except asyncio.CancelledError as exc:
-                    if self._closing or not hasattr(self._source, "athrow"):
+                    if self._closing.is_set() or not hasattr(self._source, "athrow"):
                         raise
                     # A timeout or task group inside the source cancelled this task while the source was suspended at a
                     # ``yield``. Deliver that where it belongs once the source runs again.
                     cancelled = exc
             step = anext(self._source) if cancelled is None else cast(AsyncGenerator[Any], self._source).athrow(cancelled)
             item = await step
-            if self._closing:
+            if self._closing.is_set():
                 return  # The source caught the cancellation and went on. Nobody waits for the item.
             self._wanted.clear()
             self._item.set_result(item)
@@ -617,34 +613,29 @@ class EventSourceResponse(StreamingResponse):
         async def encoded() -> AsyncIterator[bytes]:
             """Encode source events as UTF-8 server-sent event frames, yielding heartbeat comments while awaiting events."""
             pending: asyncio.Future[ServerSentEvent] | None = None
-            # The driver also closes the source, in the task that ran it.
-            self._source = None
-            driver = _SourceDriver(source, cleanup_timeout=cleanup_timeout)
-            try:
-                while True:
-                    if pending is None:
-                        pending = driver.next()
-                    done, _ = await asyncio.wait({pending}, timeout=heartbeat)
-                    if not done:
-                        yield b": ping\n\n"
-                        continue
-                    try:
-                        event = pending.result()
-                    except StopAsyncIteration:
-                        return
-                    pending = None
-                    if not isinstance(event, ServerSentEvent):
-                        raise TypeError("SSE sources must yield ServerSentEvent instances.")
-                    lines = [
-                        f"{name}: {value}"
-                        for name, value in (("event", event.event), ("id", event.id), ("retry", event.retry))
-                        if value is not None
-                    ]
-                    lines.append("data: " + _json_payload(event.data, item_model, self._request))
-                    for chunk in _chunks("\n".join(lines) + "\n\n", max_chunk_bytes):
-                        yield chunk
-            finally:
-                await driver.aclose()
+            self._source = driver = _SourceDriver(source)
+            while True:
+                if pending is None:
+                    pending = driver.next()
+                done, _ = await asyncio.wait({pending}, timeout=heartbeat)
+                if not done:
+                    yield b": ping\n\n"
+                    continue
+                try:
+                    event = pending.result()
+                except StopAsyncIteration:
+                    return
+                pending = None
+                if not isinstance(event, ServerSentEvent):
+                    raise TypeError("SSE sources must yield ServerSentEvent instances.")
+                lines = [
+                    f"{name}: {value}"
+                    for name, value in (("event", event.event), ("id", event.id), ("retry", event.retry))
+                    if value is not None
+                ]
+                lines.append("data: " + _json_payload(event.data, item_model, self._request))
+                for chunk in _chunks("\n".join(lines) + "\n\n", max_chunk_bytes):
+                    yield chunk
 
         super().__init__(
             encoded(),

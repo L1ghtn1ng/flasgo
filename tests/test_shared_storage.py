@@ -513,6 +513,15 @@ def test_redis_neighbours_cannot_use_up_the_quota_of_a_client_with_its_own_bucke
             assert await check(211, "203.0.113.1", long) == (True, 1)
             assert [await check(211, "203.0.113.2", long) for _ in range(2)] == [(True, 1), (True, 0)]
             assert await check(211, "203.0.113.1", long) == (True, 0)
+            assert await store.client.zcard(limiter._bucket_key(network_bucket(("short", "203.0.113.1")))) == 3
+            # Not even one in the same millisecond as the last request that it took over.
+            await check(270, "192.0.2.1", login)
+            assert await check(272, "203.0.113.1") == (True, 2)
+            await store.client.delete(store.key("ratelimit-registry:login"))  # There is room now.
+            assert await check(272, "203.0.113.1") == (True, 1)
+            assert [await check(272, "203.0.113.2") for _ in range(2)] == [(True, 1), (True, 0)]
+            assert await check(272, "203.0.113.1") == (True, 0)
+            assert await check(272, "203.0.113.1") == (False, 0)
             # Neighbours cannot push out requests that still count for this client either.
             await check(300, "192.0.2.1", api)  # Fills the scope for a minute.
             assert [await check(second, "198.51.100.1", api) for second in (355, 356)] == [(True, 2), (True, 1)]
@@ -610,6 +619,81 @@ def test_redis_quota_holds_when_processes_know_different_limits(redis_url: str) 
             await store.client.set(bucket + ":window", 60_000, px=60_000)
             assert await allowed(other, "198.51.100.3")
             assert not await allowed(large, "198.51.100.3")
+        finally:
+            await store.aclose()
+
+    asyncio.run(main())
+
+
+def test_redis_client_cannot_get_a_second_quota_while_it_is_counted_by_network(redis_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Room for a client's own bucket may appear at any moment, also between two calls to Redis."""
+
+    async def main() -> None:
+        store = RedisStore.from_url(redis_url, namespace="race-" + uuid4().hex)
+        limiter = RedisRateLimiter(store, max_keys=1)
+        rule = RateLimitRule(1, 60, scope="login")
+        evaluate = store.evaluate
+
+        async def allowed(client: str) -> bool:
+            return (await limiter.check(rule, request_for(client), endpoint_id="unused")).allowed
+
+        try:
+            assert await allowed("192.0.2.1")
+            others: list[bool] = []
+
+            async def evaluate_then_make_room(*args: Any) -> Any:
+                answer = await evaluate(*args)
+                monkeypatch.setattr(store, "evaluate", evaluate)
+                await store.client.delete(store.key("ratelimit-registry:login"))
+                others.append(await allowed("198.51.100.1"))
+                return answer
+
+            monkeypatch.setattr(store, "evaluate", evaluate_then_make_room)
+            first = await allowed("198.51.100.1")
+            assert [first, *others, await allowed("198.51.100.1")] == [True, False, False]
+        finally:
+            await store.aclose()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("later", ["another client", "the same client", "an earlier client"])
+def test_redis_network_remembers_what_it_handed_over_for_as_long_as_it_counts(redis_url: str, later: str) -> None:
+    """Neither a process that only knows a short window nor another client may make a network forget it sooner."""
+
+    async def main() -> None:
+        store = RedisStore.from_url(redis_url, namespace="marker-" + uuid4().hex)
+        limiter = RedisRateLimiter(store, max_keys=1)
+        long, short = RateLimitRule(3, 60, scope="api"), RateLimitRule(3, 0.2, scope="api")
+        one, two, three = "198.51.100.1", "198.51.100.2", "198.51.100.3"
+
+        async def allowed(client: str, rule: RateLimitRule) -> bool:
+            request = request_for(client)
+            request.scope[SHARED_SCOPES_KEY] = {"api": SharedScope(rule.window_seconds, 3)}  # All that this process knows.
+            return (await limiter.check(rule, request, endpoint_id="unused")).allowed
+
+        async def allowed_with_room(client: str, rule: RateLimitRule) -> bool:
+            await store.client.delete(store.key("ratelimit-registry:api"))
+            return await allowed(client, rule)
+
+        try:
+            await allowed("192.0.2.1", long)
+            assert await allowed(one, long)
+            if later == "an earlier client":
+                assert await allowed_with_room(one, long)
+                assert await allowed(two, long)
+                assert await allowed_with_room(two, long)
+                assert await allowed_with_room(one, long)
+            else:
+                assert await allowed(one, long)
+                assert await allowed_with_room(one, long if later == "another client" else short)
+                assert await allowed_with_room(*((two, short) if later == "another client" else (one, long))) is (later == "another client")
+            await asyncio.sleep(0.3)
+            await allowed_with_room("192.0.2.1", long)
+            for _ in range(3):
+                assert [await allowed(three, short) for _ in range(3)] == [True] * 3
+                await asyncio.sleep(0.25)
+            assert not await allowed_with_room(two if later == "an earlier client" else one, long)
         finally:
             await store.aclose()
 

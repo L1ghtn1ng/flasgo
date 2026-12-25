@@ -1399,7 +1399,9 @@ class Flasgo(RouteDecorators):
         yield from (("error handler", handler) for handler in self._error_handlers.values())
         yield from (("auth backend", backend) for backend in self._auth_backends.values())
         for permission in {id(item): item for auth in self._route_auth.values() for item in auth.permissions}.values():
-            yield "permission", getattr(permission, "has_permission", permission)
+            yield "permission", permission
+            if (method := getattr(permission, "has_permission", None)) is not None:
+                yield "permission", method
 
     def _misplaced_auth(self) -> list[str]:
         """Describe each use of ``authorize()`` that checks nothing: on a callback, on a dependency, or with another application.

@@ -558,7 +558,7 @@ each endpoint that uses it must require the same permissions with the same backe
 objects are the same if they have the same type and values. If Flasgo cannot tell, use one object in both places.
 Otherwise the application does not start, and `flasgo check` names the route. Move `authorize()` to the endpoint, or raise
 `abort(403)` in the dependency. For the same reason, `authorize()` on a hook, error handler, authentication backend, or permission
-function stops the application from starting. To protect a group of routes, use `Blueprint(permissions=[...])`.
+stops the application from starting. To protect a group of routes, use `Blueprint(permissions=[...])`.
 
 A keyword argument that `functools.partial` binds, as in `Depends(partial(require_role, role="admin"))`, is fixed: clients
 cannot set it, even if the parameter is marked with `Query()` or `Header()`. A `Depends()` on such a parameter still runs, and its

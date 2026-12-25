@@ -26,6 +26,8 @@ import attrs
 import pytest
 import uvicorn
 
+import flasgo.staticfiles as staticfiles_module
+import flasgo.streaming as streaming_module
 from flasgo import (
     AllowAny,
     BackgroundTasks,
@@ -2123,6 +2125,35 @@ def test_a_cause_that_is_not_raised_again_keeps_its_traceback(place: str, handle
         assert [frame.name for frame in traceback.extract_tb(saved.__traceback__)][-1:] == ["_fail"]
 
 
+@pytest.mark.parametrize("where", ["object", "class", "call", "method", None])
+def test_authorize_on_a_permission_object_is_refused(where: str | None) -> None:
+    app = _app()
+    admin = app.authorize(HasScope("admin"), backend="bearer")
+
+    def unchanged[T](item: T) -> T:
+        return item
+
+    @(admin if where == "class" else unchanged)
+    class Owner:
+        @(admin if where == "method" else unchanged)
+        def has_permission(self, request: Request, user: User) -> bool:
+            return True
+
+        @(admin if where == "call" else unchanged)
+        def __call__(self, request: Request, user: User) -> bool:
+            return True
+
+    owner = Owner()
+    if where == "object":
+        admin(owner)
+    app.get("/")(app.authorize(owner, backend="bearer")(lambda: "secret"))
+    if where is None:
+        assert app.test_client().get("/", headers={"authorization": "Bearer alice"}).text == "secret"
+    else:
+        with pytest.raises(TypeError, match=r"authorize\(\) on the permission '.*Owner.*' protects nothing"):
+            app.test_client().get("/")
+
+
 def test_a_large_exception_group_is_released_quickly() -> None:
     group = ExceptionGroup("batch", [ValueError() for _ in range(200_000)])
     started = time.perf_counter()
@@ -2163,9 +2194,10 @@ def test_the_cleanup_of_an_exhausted_event_source_may_take_a_moment(fails: bool)
     assert closed == ["closed"]
 
 
-@pytest.mark.parametrize("ended_by", ["timeout", "client"])
-def test_an_exhausted_event_source_cannot_hold_the_stream_open(ended_by: str) -> None:
-    cancelled, closing = asyncio.Event(), asyncio.Event()
+@pytest.mark.parametrize("leaves", [False, True])
+@pytest.mark.parametrize("resists", [False, True])
+def test_an_exhausted_event_source_cannot_hold_the_stream_open(resists: bool, leaves: bool) -> None:
+    cancelled, closing, released, closed = (asyncio.Event() for _ in range(4))
 
     class Events:
         def __aiter__(self) -> Self:
@@ -2180,14 +2212,18 @@ def test_an_exhausted_event_source_cannot_hold_the_stream_open(ended_by: str) ->
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
                 cancelled.set()
-                raise
+                if not resists:
+                    raise
+                await released.wait()
+                closed.set()
 
     async def main() -> None:
-        response = EventSourceResponse(Events(), cleanup_timeout=0.05 if ended_by == "timeout" else 5)
+        active = len(streaming_module._active_cleanups)
+        response = EventSourceResponse(Events(), cleanup_timeout=0.05)
         sent: list[dict[str, Any]] = []
 
         async def receive() -> dict[str, Any]:
-            await (asyncio.Event() if ended_by == "timeout" else closing).wait()
+            await (closing if leaves else asyncio.Event()).wait()
             return {"type": "http.disconnect"}
 
         async def send(message: dict[str, Any]) -> None:
@@ -2195,15 +2231,66 @@ def test_an_exhausted_event_source_cannot_hold_the_stream_open(ended_by: str) ->
 
         response.receive = receive
         async with asyncio.timeout(2):
-            if ended_by == "timeout":
-                await response.send(send)
-                assert sent[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
-            else:
-                with pytest.raises(ConnectionError):
-                    await response.send(send)
+            await response.send(send)
+            assert sent[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
+            assert response._metrics_outcome == "cleanup_timeout"
             await cancelled.wait()
+            if resists:
+                assert len(streaming_module._active_cleanups) == active + 1  # Until it really ends.
+                released.set()
+                await closed.wait()
+            await asyncio.sleep(0.01)
+            assert len(streaming_module._active_cleanups) == active
 
     asyncio.run(main())
+
+
+def test_exhausted_event_sources_share_the_limit_on_cleanups(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(streaming_module, "_MAX_ACTIVE_CLEANUPS", 3)
+    monkeypatch.setattr(streaming_module, "_active_cleanups", set())
+    tasks: list[tuple[object, object]] = []
+    running = most = 0
+    finished = asyncio.Event()
+
+    class Events:
+        def __aiter__(self) -> Self:
+            return self
+
+        async def __anext__(self) -> ServerSentEvent:
+            self.task = asyncio.current_task()
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            nonlocal running, most
+            running += 1
+            most = max(most, running)
+            await asyncio.sleep(0.01)
+            running -= 1
+            tasks.append((self.task, asyncio.current_task()))
+            if len(tasks) == 12:
+                finished.set()
+
+    async def send(message: dict[str, Any]) -> None: ...
+
+    async def main() -> None:
+        await asyncio.gather(*(EventSourceResponse(Events()).send(send) for _ in range(12)))
+        await finished.wait()
+
+    asyncio.run(asyncio.wait_for(main(), 5))
+    assert most == 3
+    assert all(first is second for first, second in tasks)  # Each is still closed in the task that ran it.
+
+
+def test_reading_an_event_stream_to_its_end_leaves_no_task_behind() -> None:
+    async def events() -> AsyncIterator[ServerSentEvent]:
+        yield ServerSentEvent(1)
+
+    async def main() -> int:
+        assert [chunk async for chunk in EventSourceResponse(events()).iterator] == [b"data: 1\n\n"]
+        await asyncio.sleep(0)
+        return len(asyncio.all_tasks())
+
+    assert asyncio.run(main()) == 1
 
 
 @pytest.mark.parametrize(
@@ -2272,6 +2359,32 @@ def test_the_encoding_of_a_static_file_is_checked_once(tmp_path: Path, monkeypat
     assert opened == ["page.html"]
     assert client.get("/static/page.html").text == "text"
     assert opened == ["page.html"] * 2  # To send it.
+
+
+@pytest.mark.parametrize(
+    ("content", "content_type"),
+    [
+        (b'<meta charset="windows-1252">\xc3\xa9', "text/html"),
+        ("é".encode("cp1252") * 100_000, "text/html"),
+        ("é".encode() * 100_000, "text/html; charset=utf-8"),
+    ],
+)
+def test_a_static_file_that_is_replaced_meanwhile_does_not_keep_the_encoding(
+    content: bytes, content_type: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    page = tmp_path / "page.html"
+    page.write_text("old", encoding="utf-8")
+    original = staticfiles_module._open_static_file
+
+    def replace_then_open(path: Path) -> Any:
+        (tmp_path / "next").write_bytes(content)
+        (tmp_path / "next").replace(page)
+        return original(path)
+
+    monkeypatch.setattr(staticfiles_module, "_open_static_file", replace_then_open)
+    response = Flasgo(static_folder=tmp_path).test_client().get("/static/page.html")
+    assert response.body == content
+    assert response.headers["content-type"] == content_type
 
 
 def test_checking_the_encoding_of_a_static_file_does_not_take_long(tmp_path: Path) -> None:

@@ -2068,6 +2068,30 @@ def test_neighbours_cannot_push_out_requests_that_still_count_for_a_client(monke
     asyncio.run(main())
 
 
+def test_a_neighbour_does_not_count_for_a_client_even_if_the_clock_has_not_moved(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    monkeypatch.setattr("flasgo.ratelimit.time.monotonic", lambda: now)
+    limiter = RateLimiter(max_keys=1)
+    login, short = RateLimitRule(3, 60, scope="login"), RateLimitRule(3, 10, scope="login")
+
+    async def check(client: str, rule: RateLimitRule = login) -> tuple[bool, int]:
+        decision = await limiter.check(rule, _request(client), endpoint_id="unused")
+        return decision.allowed, decision.remaining
+
+    async def main() -> None:
+        nonlocal now
+        await check("192.0.2.1", short)
+        now = 9.0
+        assert await check("198.51.100.1") == (True, 2)
+        limiter._remove_bucket(("login", "192.0.2.1"))  # There is room now.
+        assert await check("198.51.100.1") == (True, 1)
+        assert [await check("198.51.100.2") for _ in range(2)] == [(True, 1), (True, 0)]
+        assert await check("198.51.100.1") == (True, 0)
+        assert await check("198.51.100.1") == (False, 0)
+
+    asyncio.run(main())
+
+
 def test_clients_of_a_network_get_quotas_of_their_own_again(monkeypatch: pytest.MonkeyPatch) -> None:
     """Requests that keep arriving after a scope was full must not keep a network on one shared quota."""
     now = 0.0
