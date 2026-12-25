@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from warnings import deprecated
 
-from .logging import log_event
+from .logging import log_event, release_traceback
 
 if TYPE_CHECKING:
     from .metrics import Metrics
@@ -139,10 +139,10 @@ class BackgroundTasks:
             except asyncio.CancelledError:
                 outcome = "cancelled"
                 raise
-            except Exception:
+            except Exception as exc:
                 outcome = "failure"
-                log_event(logger, logging.ERROR, "background-task-failed", request_id=task.request_id)
-                logger.debug("background task exception", exc_info=True)
+                log_event(logger, logging.ERROR, "background-task-failed", exc_info=exc, request_id=task.request_id)
+                release_traceback(exc)
             finally:
                 # Outside the task's try: an observer error must not relabel a successful task as failed.
                 if self._observer is not None and outcome != "cancelled":

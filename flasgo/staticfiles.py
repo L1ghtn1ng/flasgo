@@ -20,8 +20,8 @@ def _open_static_file(path: Path) -> BinaryIO:
     return cast(BinaryIO, path.open("rb"))
 
 
-def _read_static_chunk(handle: BinaryIO) -> bytes:
-    return handle.read(_STREAM_CHUNK_SIZE)
+def _read_static_chunk(handle: BinaryIO, limit: int) -> bytes:
+    return handle.read(min(limit, _STREAM_CHUNK_SIZE))
 
 
 class StaticFileResponse(Response):
@@ -73,7 +73,14 @@ class StaticFileResponse(Response):
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
                 return
 
-            while chunk := await asyncio.to_thread(_read_static_chunk, handle):
+            # The file can be overwritten in place meanwhile, but the client was told this length.
+            remaining = self._size
+            while remaining:
+                chunk = await asyncio.to_thread(_read_static_chunk, handle, remaining)
+                if not chunk:
+                    # Without a final message, the server closes the connection, so the client sees that data is missing.
+                    raise RuntimeError(f"The static file {self._path.name!r} became shorter while it was sent.")
+                remaining -= len(chunk)
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
             await send({"type": "http.response.body", "body": b"", "more_body": False})
         finally:
@@ -150,6 +157,8 @@ async def build_static_response(
         # e.g. ``.tar.gz`` or ``.xz``: sending Content-Encoding would make browsers decode (or fail to decode) the
         # download, so serve the archive itself.
         content_type, encoding = _ARCHIVE_CONTENT_TYPES.get(encoding, "application/octet-stream"), None
+    if content_type is not None and content_type.startswith("text/"):
+        content_type += "; charset=utf-8"  # Without it, browsers fall back to an older encoding.
     headers = {"cache-control": cache_control, "etag": etag, "last-modified": last_modified}
     if encoding:
         headers["content-encoding"] = encoding

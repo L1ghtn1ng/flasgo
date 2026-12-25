@@ -750,9 +750,17 @@ def test_reused_containers_count_toward_the_response_work_limit_at_every_occurre
     assert time.perf_counter() - started < 5
 
 
+def _nested_boxes(levels: int, innermost: _Box | None = None) -> _Box:
+    box = innermost or _Box([])
+    for _ in range(levels):
+        box = _Box([box])
+    return box
+
+
 def test_reused_containers_count_toward_the_depth_limit_where_they_are_reused() -> None:
-    app = Flasgo(settings={"MAX_VALIDATION_DEPTH": 10})
-    deep = _Box([_Box([_Box([])])])
+    app = Flasgo()
+    # A response may be four times as deep as MAX_VALIDATION_DEPTH, and each box takes two levels.
+    deep = _nested_boxes(120)
 
     @app.get("/shallow", public=True, response_model=_Box)
     def shallow() -> _Box:
@@ -760,7 +768,7 @@ def test_reused_containers_count_toward_the_depth_limit_where_they_are_reused() 
 
     @app.get("/deep", public=True, response_model=_Box)
     def too_deep() -> _Box:
-        return _Box([deep, _Box([_Box([_Box([deep])])])])
+        return _Box([deep, _nested_boxes(10, deep)])
 
     client = TestClient(app)
     assert client.get("/shallow").status_code == 200

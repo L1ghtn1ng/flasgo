@@ -4,11 +4,12 @@ import subprocess
 import sys
 import threading
 import types
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import watchfiles
 
 from flasgo import Flasgo
 from flasgo import server as server_module
@@ -20,6 +21,26 @@ def test_build_reload_command_uses_current_process_arguments(monkeypatch: pytest
     assert command == "/usr/bin/python3 -m example.app"
 
 
+# The reloader must react to the first four, and ignore files that a running application writes.
+_WATCH_CASES = [
+    "app.py",
+    "templates/home.html",
+    "catalog.py",
+    "data.json",
+    "app.db",
+    "app.db-journal",
+    "app.sqlite3-wal",
+    "APP.SQLITE",
+    "server.log",
+    "server.log.1",
+]
+
+
+def _patch_watchfiles(monkeypatch: pytest.MonkeyPatch, **replacements: object) -> None:
+    module = types.SimpleNamespace(DefaultFilter=watchfiles.DefaultFilter, **replacements)
+    monkeypatch.setitem(server_module.sys.modules, "watchfiles", module)
+
+
 def test_run_with_reload_spawns_current_command(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls: dict[str, object] = {}
 
@@ -28,8 +49,10 @@ def test_run_with_reload_spawns_current_command(monkeypatch: pytest.MonkeyPatch,
         target: str,
         target_type: str,
         callback: object,
+        watch_filter: Callable[[object, str], bool],
         ignore_permission_denied: bool,
     ) -> int:
+        calls["watched"] = [name for name in _WATCH_CASES if watch_filter(watchfiles.Change.modified, f"/app/{name}")]
         calls["paths"] = paths
         calls["target"] = target
         calls["target_type"] = target_type
@@ -37,7 +60,9 @@ def test_run_with_reload_spawns_current_command(monkeypatch: pytest.MonkeyPatch,
         calls["ignore_permission_denied"] = ignore_permission_denied
         return 0
 
-    monkeypatch.setitem(server_module.sys.modules, "watchfiles", types.SimpleNamespace(run_process=fake_run_process))
+    monkeypatch.setitem(
+        server_module.sys.modules, "watchfiles", types.SimpleNamespace(run_process=fake_run_process, DefaultFilter=watchfiles.DefaultFilter)
+    )
     monkeypatch.setattr(server_module.sys, "orig_argv", ["/usr/bin/python3", "app.py"], raising=False)
 
     server_module.run_with_reload(reload_dirs=[tmp_path])
@@ -45,6 +70,7 @@ def test_run_with_reload_spawns_current_command(monkeypatch: pytest.MonkeyPatch,
     assert calls["paths"] == (str(tmp_path.resolve()),)
     assert calls["target"] == "/usr/bin/python3 app.py"
     assert calls["target_type"] == "command"
+    assert calls["watched"] == ["app.py", "templates/home.html", "catalog.py", "data.json"]
     assert calls["env"] == "true"
     assert calls["ignore_permission_denied"] is True
 
@@ -53,7 +79,10 @@ def test_dev_server_reload_watches_on_the_loop_and_restarts_the_child(monkeypatc
     """The reloader runs on the event loop thread and restarts (then finally stops) the server child."""
     events: list[tuple[str, object]] = []
 
-    async def fake_awatch(*paths: str, ignore_permission_denied: bool) -> AsyncIterator[set[tuple[int, str]]]:
+    async def fake_awatch(
+        *paths: str, watch_filter: Callable[[object, str], bool], ignore_permission_denied: bool
+    ) -> AsyncIterator[set[tuple[int, str]]]:
+        assert [name for name in _WATCH_CASES if watch_filter(watchfiles.Change.modified, f"/app/{name}")] == _WATCH_CASES[:4]
         events.append(("watch", (paths, threading.current_thread() is threading.main_thread(), ignore_permission_denied)))
         yield {(1, str(tmp_path / "app.py"))}
 
@@ -64,7 +93,9 @@ def test_dev_server_reload_watches_on_the_loop_and_restarts_the_child(monkeypatc
     def fake_stop(process: object, **_: object) -> None:
         events.append(("stop", process))
 
-    monkeypatch.setitem(server_module.sys.modules, "watchfiles", types.SimpleNamespace(awatch=fake_awatch))
+    monkeypatch.setitem(
+        server_module.sys.modules, "watchfiles", types.SimpleNamespace(awatch=fake_awatch, DefaultFilter=watchfiles.DefaultFilter)
+    )
     monkeypatch.setattr(server_module, "_start_reload_child", fake_start)
     monkeypatch.setattr(server_module, "_stop_reload_child", fake_stop)
     monkeypatch.setattr(server_module.sys, "orig_argv", ["/usr/bin/python3", "app.py"], raising=False)
@@ -94,11 +125,13 @@ def test_cancelling_the_reloader_stops_the_server_child(monkeypatch: pytest.Monk
         child_running.set()
         return process
 
-    async def idle_awatch(*paths: str, ignore_permission_denied: bool) -> AsyncIterator[set[tuple[int, str]]]:
+    async def idle_awatch(*paths: str, **options: object) -> AsyncIterator[set[tuple[int, str]]]:
         await asyncio.Event().wait()
         yield set()
 
-    monkeypatch.setitem(server_module.sys.modules, "watchfiles", types.SimpleNamespace(awatch=idle_awatch))
+    monkeypatch.setitem(
+        server_module.sys.modules, "watchfiles", types.SimpleNamespace(awatch=idle_awatch, DefaultFilter=watchfiles.DefaultFilter)
+    )
     monkeypatch.setattr(server_module, "_start_reload_child", start)
     monkeypatch.setattr(server_module.sys, "orig_argv", [sys.executable, "-c", "import time; time.sleep(60)"], raising=False)
     monkeypatch.delenv(server_module._RELOAD_ENV, raising=False)
@@ -131,11 +164,13 @@ def test_cancelling_the_reloader_while_a_child_is_starting_stops_that_child(
         started.append(process)
         return process
 
-    async def idle_awatch(*paths: str, ignore_permission_denied: bool) -> AsyncIterator[set[tuple[int, str]]]:
+    async def idle_awatch(*paths: str, **options: object) -> AsyncIterator[set[tuple[int, str]]]:
         await asyncio.Event().wait()
         yield set()
 
-    monkeypatch.setitem(server_module.sys.modules, "watchfiles", types.SimpleNamespace(awatch=idle_awatch))
+    monkeypatch.setitem(
+        server_module.sys.modules, "watchfiles", types.SimpleNamespace(awatch=idle_awatch, DefaultFilter=watchfiles.DefaultFilter)
+    )
     monkeypatch.setattr(server_module, "_start_reload_child", slow_start)
     monkeypatch.setattr(server_module.sys, "orig_argv", [sys.executable, "-c", "import time; time.sleep(60)"], raising=False)
     monkeypatch.delenv(server_module._RELOAD_ENV, raising=False)
@@ -190,6 +225,8 @@ def test_dev_server_uses_hardened_uvicorn_configuration(monkeypatch: pytest.Monk
         def __init__(self, config: object) -> None:
             seen["config"] = config
 
+        def handle_exit(self, sig: int, frame: object) -> None: ...
+
         async def serve(self) -> None:
             seen["served"] = True
 
@@ -241,11 +278,13 @@ def test_cancelled_reloader_waits_for_the_child_to_stop_without_blocking_the_loo
         release.wait(10)
         stopped.append(process)
 
-    async def idle_awatch(*paths: str, ignore_permission_denied: bool) -> AsyncIterator[set[tuple[int, str]]]:
+    async def idle_awatch(*paths: str, **options: object) -> AsyncIterator[set[tuple[int, str]]]:
         await asyncio.Event().wait()
         yield set()
 
-    monkeypatch.setitem(server_module.sys.modules, "watchfiles", types.SimpleNamespace(awatch=idle_awatch))
+    monkeypatch.setitem(
+        server_module.sys.modules, "watchfiles", types.SimpleNamespace(awatch=idle_awatch, DefaultFilter=watchfiles.DefaultFilter)
+    )
     monkeypatch.setattr(server_module, "_start_reload_child", lambda command: "child")
     monkeypatch.setattr(server_module, "_stop_reload_child", slow_stop)
     monkeypatch.setattr(server_module.sys, "orig_argv", ["/usr/bin/python3", "app.py"], raising=False)
@@ -304,6 +343,13 @@ def test_stop_falls_back_to_sigkill_when_sigint_cannot_be_sent() -> None:
     assert child.calls == ["sigint", "kill", "wait"]
 
 
+def test_stop_lets_a_child_that_received_ctrl_c_finish_by_itself() -> None:
+    """A second signal would make Uvicorn skip the application's shutdown."""
+    child = _FakeChild()
+    server_module._stop_reload_child(cast(Any, child), signalled=True)
+    assert child.calls == ["wait"]
+
+
 def test_stop_treats_an_already_exited_child_as_stopped() -> None:
     child = _FakeChild(signal_error=ProcessLookupError())
     server_module._stop_reload_child(cast(Any, child))
@@ -316,11 +362,13 @@ def test_failed_child_stop_is_reported_instead_of_hidden_by_cancellation(monkeyp
     def broken_stop(process: object, **_: object) -> None:
         raise OSError("kill failed")
 
-    async def idle_awatch(*paths: str, ignore_permission_denied: bool) -> AsyncIterator[set[tuple[int, str]]]:
+    async def idle_awatch(*paths: str, **options: object) -> AsyncIterator[set[tuple[int, str]]]:
         await asyncio.Event().wait()
         yield set()
 
-    monkeypatch.setitem(server_module.sys.modules, "watchfiles", types.SimpleNamespace(awatch=idle_awatch))
+    monkeypatch.setitem(
+        server_module.sys.modules, "watchfiles", types.SimpleNamespace(awatch=idle_awatch, DefaultFilter=watchfiles.DefaultFilter)
+    )
     monkeypatch.setattr(server_module, "_start_reload_child", lambda command: "child")
     monkeypatch.setattr(server_module, "_stop_reload_child", broken_stop)
     monkeypatch.setattr(server_module.sys, "orig_argv", ["/usr/bin/python3", "app.py"], raising=False)

@@ -1177,7 +1177,7 @@ def test_tuple_responses_validate_status_and_headers_like_responses() -> None:
 
     response = to_response(("created", 201, {"X-Id": "7"}))
     assert (response.status_code, response.headers["x-id"], response.headers["content-length"]) == (201, "7", "7")
-    with pytest.raises(ValueError, match="between 100 and 599"):
+    with pytest.raises(ValueError, match="between 200 and 599"):
         to_response(("body", 999))
 
 

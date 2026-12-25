@@ -1,4 +1,5 @@
 import json
+import math
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -17,10 +18,18 @@ type Endpoint = Callable[..., ResponseValue | Awaitable[ResponseValue]]
 type WebSocketEndpoint = Callable[..., Awaitable[None] | None]
 type _GroupMatcher = Callable[[str], dict[str, str] | None]
 
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if math.isinf(value):  # Too many digits. JSON cannot represent it.
+        raise ValueError("The number is out of range.")
+    return value
+
+
 _CONVERTERS: dict[str, tuple[str, Callable[[str], Any]]] = {
     "str": (r"[^/]+", str),
     "int": (r"[0-9]+", int),
-    "float": (r"[0-9]+(?:\.[0-9]+)?", float),
+    "float": (r"[0-9]+(?:\.[0-9]+)?", _finite_float),
     "path": (r".+", str),
 }
 

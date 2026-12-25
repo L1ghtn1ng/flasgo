@@ -8,6 +8,8 @@ from ._otel import current_trace_ids
 
 _FIELD_RE = re.compile(r"[^a-zA-Z0-9_.:/@+\\-]")
 _OWNED_HANDLER = "_flasgo_owned_handler"
+_CONTROL_CHARACTER_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_ROUTE_PARAMETER_RE = re.compile(r"(<[A-Za-z0-9_:]{1,100}>)")
 _STANDARD_RECORD_FIELDS = frozenset(logging.makeLogRecord({}).__dict__)
 
 
@@ -40,6 +42,15 @@ class FlasgoJSONFormatter(logging.Formatter):
         return json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str, allow_nan=False)
 
 
+def _indent_continuation(text: str) -> str:
+    """Make sure that text inside an exception message cannot look like another log record.
+
+    Every line but the first is indented, and control characters are escaped, since a terminal would let them move the
+    cursor or erase lines.
+    """
+    return "\n  ".join(_CONTROL_CHARACTER_RE.sub(lambda match: f"\\x{ord(match[0]):02x}", line) for line in text.splitlines())
+
+
 class _FlasgoTextFormatter(logging.Formatter):
     @override
     def format(self, record: logging.LogRecord) -> str:
@@ -64,9 +75,9 @@ class _FlasgoTextFormatter(logging.Formatter):
         if record.exc_info and not record.exc_text:
             record.exc_text = self.formatException(record.exc_info)
         if record.exc_text:
-            line = f"{line}\n{record.exc_text}"
+            line = f"{line}\n{_indent_continuation(record.exc_text)}"
         if record.stack_info:
-            line = f"{line}\n{self.formatStack(record.stack_info)}"
+            line = f"{line}\n{_indent_continuation(self.formatStack(record.stack_info))}"
         return line
 
 
@@ -99,12 +110,64 @@ def configure_logging(
     return logger
 
 
+_ANSWERED = "__flasgo_answered__"
+
+
+def release_traceback(exc: BaseException, *, chain: bool = True) -> None:
+    """Drop the frames that an exception keeps alive, once it has been logged or answered and nothing else needs them.
+
+    An application may raise one object again and again. Python adds the frames of each time to it, so logging its traceback
+    would take longer for every request. ``chain`` tells whether nothing else needs its causes either.
+    """
+    BaseException.with_traceback(exc, None)  # Assigning the attribute fails for a frozen dataclass.
+    if chain:
+        _release_reused_causes(exc)
+
+
+def was_answered(exc: BaseException) -> bool:
+    """Return whether an exception object was raised for an earlier request too, and hide the mark from the application."""
+    return exc.__dict__.pop(_ANSWERED, False)
+
+
+def release_reused_traceback(exc: BaseException, *, reused: bool) -> None:
+    """Do the same for an exception that the application may still use, but only if it is ``reused`` for each request."""
+    if reused:
+        release_traceback(exc)
+    else:
+        _release_reused_causes(exc)
+    exc.__dict__[_ANSWERED] = True
+
+
+def _release_reused_causes(exc: BaseException) -> None:
+    for item in _causes(exc):
+        if _ANSWERED in item.__dict__:
+            BaseException.with_traceback(item, None)
+        item.__dict__[_ANSWERED] = True
+
+
+def _causes(exc: BaseException) -> list[BaseException]:
+    """Return the exceptions that a log entry about ``exc`` shows as well."""
+    found: list[BaseException] = []
+    pending = [exc]
+    while pending and len(found) < 64:
+        current = pending.pop()
+        members = current.exceptions if isinstance(current, BaseExceptionGroup) else ()
+        for item in (current.__cause__, current.__context__, *members):
+            if item is not None and item is not exc and not any(item is other for other in found):
+                found.append(item)
+                pending.append(item)
+    return found
+
+
 def log_event(
     logger: logging.Logger,
     level: int,
     event: str,
+    *,
+    exc_info: BaseException | None = None,
     **fields: object,
 ) -> None:
+    """Log a named event with bounded, sanitized fields, and the traceback of ``exc_info`` if given."""
     if not logger.isEnabledFor(level):
         # Skip sanitizing fields for records that would be discarded (for example before configure_logging).
         return
@@ -118,5 +181,7 @@ def log_event(
         if isinstance(value, (int, float, bool)):
             safe_fields[key] = value
         else:
-            safe_fields[key] = sanitize_log_value(value)
-    logger.log(level, safe_fields["event"], extra=safe_fields)
+            # A route's own "<name>" parameters, as metrics label them. Paths of unknown routes come from the client.
+            parts = _ROUTE_PARAMETER_RE.split(str(value)) if key == "route" else [value]
+            safe_fields[key] = "".join(part if index % 2 else sanitize_log_value(part) for index, part in enumerate(parts))[:256]
+    logger.log(level, safe_fields["event"], extra=safe_fields, exc_info=exc_info)

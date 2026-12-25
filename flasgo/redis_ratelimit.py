@@ -1,9 +1,10 @@
 import json
 import math
+from typing import Any
 from uuid import uuid4
 
 from ._request import Request
-from .ratelimit import RateLimitDecision, RateLimitRule, rate_limit_key
+from .ratelimit import RateLimitDecision, RateLimitRule, network_bucket, rate_limit_identity, shared_scope
 from .stores import RedisStore, StoreUnavailable
 
 _LIMIT_SCRIPT = """
@@ -11,28 +12,51 @@ local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
 local max_keys = tonumber(ARGV[1])
 local member = ARGV[2]
-local n = (#KEYS - 1) / 2
-local windows, missing, seen = {}, 0, {}
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+local n = #KEYS / 4
+-- KEYS holds a registry, bucket, window, and quota key per rule. Each scope has its own registry and capacity.
+local windows, keep, missing, seen = {}, {}, {}, {}
 for i = 1, n do
-    local key = KEYS[2*i]
-    local window = tonumber(ARGV[2*i+2])
-    windows[key] = math.max(windows[key] or 0, tonumber(redis.call('GET', KEYS[2*i+1])) or 0, window)
+    local registry, key = KEYS[4*i-3], KEYS[4*i-2]
+    -- ARGV holds a limit and window per rule, then the longest window and largest limit sharing the bucket's scope.
+    windows[key] = math.max(windows[key] or 0, tonumber(redis.call('GET', KEYS[4*i-1])) or 0, tonumber(ARGV[4*i+1]))
+    -- Other processes may know rules with larger quotas. Nothing may be dropped from a bucket that was also written by a
+    -- version that does not store quotas. That version leaves the quota with another expiry than the window, or without one.
+    local quota = tonumber(redis.call('GET', KEYS[4*i]))
+    local current = quota and redis.call('PTTL', KEYS[4*i]) == redis.call('PTTL', KEYS[4*i-1])
+    if current or redis.call('EXISTS', key) == 0 then
+        keep[key] = math.max(keep[key] or 0, quota or 0, tonumber(ARGV[4*i+2]))
+    end
+    if not missing[registry] then
+        redis.call('ZREMRANGEBYSCORE', registry, '-inf', now)
+        missing[registry] = 0
+    end
     if not seen[key] then
         seen[key] = true
-        if not redis.call('ZSCORE', KEYS[1], key) then missing = missing + 1 end
+        if not redis.call('ZSCORE', registry, key) then missing[registry] = missing[registry] + 1 end
     end
 end
-if redis.call('ZCARD', KEYS[1]) + missing > max_keys then
-    -- Registry scores are bucket expiry times, so the lowest one is when capacity next frees up.
-    local earliest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
-    return {{-1, math.max(1, math.ceil(((tonumber(earliest[2]) or (now + 1000)) - now) / 1000))}}
+local wait, full = 0, {}
+for registry, count in pairs(missing) do
+    if count > 0 and redis.call('ZCARD', registry) + count > max_keys then
+        full[registry] = true
+        -- Registry scores are bucket expiry times, so the lowest one is when capacity next frees up.
+        local earliest = redis.call('ZRANGE', registry, 0, 0, 'WITHSCORES')
+        wait = math.max(wait, 1, math.ceil(((tonumber(earliest[2]) or (now + 1000)) - now) / 1000))
+    end
+end
+if wait > 0 then
+    -- Also say which rules lack a bucket, so that the caller can count those clients in another way.
+    local refused = {}
+    for i = 1, n do
+        if full[KEYS[4*i-3]] and not redis.call('ZSCORE', KEYS[4*i-3], KEYS[4*i-2]) then refused[#refused+1] = i end
+    end
+    return {{-1, wait}, refused}
 end
 local results, allowed = {}, true
 for i = 1, n do
-    local key = KEYS[2*i]
-    local limit = tonumber(ARGV[2*i+1])
-    local window = tonumber(ARGV[2*i+2])
+    local key = KEYS[4*i-2]
+    local limit = tonumber(ARGV[4*i-1])
+    local window = tonumber(ARGV[4*i])
     redis.call('ZREMRANGEBYSCORE', key, '-inf', now - windows[key])
     local count = redis.call('ZCOUNT', key, '(' .. (now-window), '+inf')
     local first = redis.call('ZRANGEBYSCORE', key, '(' .. (now-window), '+inf', 'WITHSCORES', 'LIMIT', 0, 1)
@@ -50,16 +74,22 @@ for i = 1, n do
 end
 seen = {}
 for i = 1, n do
-    local key = KEYS[2*i]
+    local registry, key = KEYS[4*i-3], KEYS[4*i-2]
     if not seen[key] then
         seen[key] = true
-        if allowed then redis.call('ZADD', key, now, member) end
+        if allowed then
+            redis.call('ZADD', key, now, member)
+            if keep[key] then redis.call('ZREMRANGEBYRANK', key, 0, -keep[key] - 1) end
+        end
         local last = redis.call('ZREVRANGE', key, 0, 0, 'WITHSCORES')
         if last[2] then
             local expiry = tonumber(last[2]) + windows[key]
             redis.call('PEXPIREAT', key, expiry)
-            redis.call('SET', KEYS[2*i+1], windows[key], 'PXAT', expiry)
-            redis.call('ZADD', KEYS[1], expiry, key)
+            redis.call('SET', KEYS[4*i-1], windows[key], 'PXAT', expiry)
+            if keep[key] then redis.call('SET', KEYS[4*i], keep[key], 'PXAT', expiry) end
+            redis.call('ZADD', registry, expiry, key)
+            local newest = redis.call('ZREVRANGE', registry, 0, 0, 'WITHSCORES')
+            redis.call('PEXPIREAT', registry, tonumber(newest[2]))
         end
     end
 end
@@ -71,7 +101,8 @@ class RedisRateLimiter:
     """Atomic shared sliding-window quotas for Redis and Valkey.
 
     All rules in one phase are evaluated together; a denial never consumes another
-    passing quota. Capacity pressure rejects new keys without evicting active ones.
+    passing quota. Capacity pressure counts new clients by their wider network, then rejects
+    new keys, without evicting active ones.
     """
 
     def __init__(self, store: RedisStore, *, max_keys: int = 10_000) -> None:
@@ -79,7 +110,7 @@ class RedisRateLimiter:
 
         Parameters:
                 store (RedisStore): Redis or Valkey backend used for rate-limit state.
-                max_keys (int): Maximum number of active keys the limiter may track.
+                max_keys (int): Maximum number of active keys the limiter may track for each scope.
 
         Raises:
                 ValueError: If `max_keys` is not a positive integer.
@@ -119,17 +150,19 @@ class RedisRateLimiter:
             return []
         if len(rules) > 64:
             raise ValueError("Shared rate limiting supports at most 64 rules in one phase.")
-        keys = [self.store.prefix + "ratelimit-registry"]
-        args: list[str | int] = [self.max_keys, uuid4().hex]
-        for rule, endpoint_id in rules:
-            identity = rate_limit_key(rule, req)
-            key = self.store.key("ratelimit:" + json.dumps([rule.scope or endpoint_id, identity]))
-            keys.extend((key, key + ":window"))
-            args.extend((rule.requests, math.ceil(rule.window_seconds * 1000)))
-        rows = await self.store.evaluate(_LIMIT_SCRIPT, keys, args)
-        if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], list) and rows[0][:1] == [-1]:
+        identities = [rate_limit_identity(rule, req) for rule, _ in rules]
+        buckets = [(rule.scope or endpoint_id, identity) for (rule, endpoint_id), (identity, _) in zip(rules, identities, strict=True)]
+        rows = await self._evaluate(rules, buckets, req)
+        # Count new clients by their wider network instead, so that one network cannot shut out all the others.
+        wait = math.inf
+        if by_address := [index for index in _refused_rules(rows) if identities[index][1]]:
+            for index in by_address:
+                buckets[index] = network_bucket(buckets[index])
+            wait = rows[0][1]
+            rows = await self._evaluate(rules, buckets, req)
+        if isinstance(rows, list) and rows and isinstance(rows[0], list) and rows[0][:1] == [-1]:
             req.scope["flasgo.rate_limit_capacity"] = True
-            wait = max(1, int(rows[0][1]))
+            wait = max(1, int(min(wait, rows[0][1])))  # Room in either scope is enough.
             return [RateLimitDecision(False, rule.requests, 0, wait, wait) for rule, _ in rules]
         if not isinstance(rows, list) or len(rows) != len(rules):
             raise StoreUnavailable("Shared limiter returned invalid accounting data.")
@@ -137,3 +170,22 @@ class RedisRateLimiter:
             return [RateLimitDecision(bool(row[0]), *map(int, row[1:])) for row in rows]
         except (TypeError, ValueError, IndexError) as exc:
             raise StoreUnavailable("Shared limiter returned invalid accounting data.") from exc
+
+    async def _evaluate(self, rules: list[tuple[RateLimitRule, str]], buckets: list[tuple[str, str]], req: Request) -> Any:
+        """Run the script for rules that count against the given buckets, each a scope and an identity."""
+        keys: list[str] = []
+        args: list[str | int] = [self.max_keys, uuid4().hex]
+        for (rule, _endpoint_id), (scope, identity) in zip(rules, buckets, strict=True):
+            key = self.store.key("ratelimit:" + json.dumps([scope, identity]))
+            keys.extend((self.store.key("ratelimit-registry:" + scope), key, key + ":window", key + ":quota"))
+            shared = shared_scope(rule, req)
+            args.extend((rule.requests, math.ceil(rule.window_seconds * 1000), math.ceil(shared.window_seconds * 1000), shared.requests))
+        return await self.store.evaluate(_LIMIT_SCRIPT, keys, args)
+
+
+def _refused_rules(rows: Any) -> list[int]:
+    """Return the positions of the rules whose scope has no room for this client."""
+    match rows:
+        case [[-1, _], [*positions]]:
+            return [int(position) - 1 for position in positions]
+    return []

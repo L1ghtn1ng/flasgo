@@ -1,15 +1,19 @@
 import asyncio
 import binascii
 import codecs
+import encodings.aliases
 import json
+import math
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from itertools import accumulate
 from typing import TYPE_CHECKING, Any, overload, override
 from urllib.parse import parse_qs, unquote_to_bytes
 
+from ._headers import Headers
 from .exceptions import HTTPException, _RequestRejection
-from .types import Receive, Scope
+from .types import Message, Receive, Scope
 
 if TYPE_CHECKING:
     from ._session import Session
@@ -23,24 +27,41 @@ DEFAULT_MAX_FORM_FIELDS = 1_000
 MAX_MULTIPART_PART_HEADER_BYTES = 16_384
 # Request data may name its own text encoding, so only codecs with C implementations and linear decoding are
 # accepted. Python also ships codecs such as ``punycode`` whose pure-Python decoder is quadratic.
-_FORM_CHARSETS = frozenset(
-    codecs.lookup(name).name
-    for name in (
-        "utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be", "ascii",
-        *(f"iso-8859-{number}" for number in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16)),
-        *(f"windows-125{number}" for number in range(9)),
-        "koi8-r", "koi8-u", "mac-roman", "shift_jis", "cp932", "euc-jp", "iso-2022-jp", "gb2312", "gbk", "gb18030",
-        "big5", "cp950", "euc-kr", "cp949",
-    )
+_FORM_CHARSETS = (
+    "utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be", "ascii",
+    *(f"iso-8859-{number}" for number in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16)),
+    *(f"windows-125{number}" for number in range(9)),
+    "koi8-r", "koi8-u", "mac-roman", "shift_jis", "cp932", "euc-jp", "iso-2022-jp", "gb2312", "gbk", "gb18030",
+    "big5", "cp950", "euc-kr", "cp949",
 )  # fmt: skip
+
+
+def _form_codecs() -> dict[str, str]:
+    """Map every spelling of the allowed charsets to the name of its codec.
+
+    ``codecs.lookup`` searches for a module to import for each unknown name, which a client can repeat thousands of times.
+    """
+    codec_names = {}
+    for charset in _FORM_CHARSETS:
+        key = _charset_key(charset)
+        codec_names[encodings.aliases.aliases.get(key, key)] = codecs.lookup(charset).name
+    spellings = {alias: codec_names[module] for alias, module in encodings.aliases.aliases.items() if module in codec_names}
+    return {_charset_key(name): codec for name, codec in (spellings | codec_names).items()}
+
+
+def _charset_key(charset: str) -> str:
+    return re.sub(r"[^0-9a-z]+", "_", charset.lower()).strip("_")
+
+
+_FORM_CODECS = _form_codecs()
 _MEDIA_TYPE_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+/[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _JSON_BODY_ERROR = "Malformed JSON request body. Send valid JSON and set Content-Type: application/json."
 
 
 def _scope_positive_int(scope: Scope, key: str, default: int) -> int:
     value = scope.get(key)
-    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-        return value
+    if isinstance(value, int | float) and not isinstance(value, bool) and value > 0:
+        return max(1, int(value))  # A setting may be written as 1e6.
     return default
 
 
@@ -63,33 +84,85 @@ def _reject_json_constant(value: str) -> Any:
     raise ValueError(f"Invalid JSON constant: {value!r}")
 
 
+def _parse_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):  # ``json`` calls ``parse_constant`` for "Infinity", but not for "1e999".
+        raise ValueError("JSON number is out of range.")
+    return number
+
+
+_SURROGATE_ESCAPE_RE = re.compile(r"\\u[dD][89a-fA-F]")
+_JSON_STRING_RE = re.compile(rb'"[^"\\]*+(?:\\.[^"\\]*+)*+"')
+_JSON_NON_STRUCTURE = bytes(set(range(256)) - set(b'"[]{}'))
+_JSON_NON_BRACKETS = bytes(set(range(256)) - set(b"[]{}"))
+_BRACKET_STEPS = bytes.maketrans(b"[{]}", b"\1\1\2\2")
+# Responses can contain anything up to this depth, see ``response_budget()``. Writing far deeper data would exceed Python's
+# own recursion limit.
+MAX_JSON_NESTING = 128
+
+
+def loads_json(text: str, *, max_nesting: int = MAX_JSON_NESTING) -> Any:
+    """Parse request JSON, raising ``ValueError`` for anything that could not be sent back out.
+
+    An application that relays such a value to other clients would fail for them.
+    """
+    value = json.loads(text, parse_constant=_reject_json_constant, parse_float=_parse_json_float)
+    if _exceeds_json_nesting(text, max_nesting):
+        raise ValueError("JSON is nested too deeply.")
+    if _SURROGATE_ESCAPE_RE.search(text):
+        # An unpaired surrogate such as "\\ud800" is valid JSON but cannot be encoded. Raises UnicodeEncodeError, a
+        # ValueError; pairs encode normally.
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    return value
+
+
+def _exceeds_json_nesting(text: str, limit: int) -> bool:
+    """Return whether valid JSON text nests arrays and objects deeper than ``limit``."""
+    if text.count("[") + text.count("{") <= limit:
+        return False
+    # Every step is a single pass in C, since the text can be as long as the request body limit allows.
+    data = text.encode("utf-8", "surrogatepass")
+    if b"\\" not in data:
+        # Without escapes, a string that contains no bracket is now just two quotes. That leaves little for the pattern.
+        data = data.translate(None, _JSON_NON_STRUCTURE).replace(b'""', b"")
+    if b'"' in data:
+        data = _JSON_STRING_RE.sub(b"", data)
+    brackets = data.translate(_BRACKET_STEPS, _JSON_NON_BRACKETS)
+    return max(accumulate(map((0, 1, -1).__getitem__, brackets)), default=0) > limit
+
+
+_CONTROL_CHARACTERS = dict.fromkeys((*range(0x20), *range(0x7F, 0xA0)))
+# All whitespace that remains, and dots, so that neither can expose the other at the end of a name.
+_FILENAME_EDGES = " .\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
+
 def _sanitize_filename(filename: str) -> str:
     """Return a path-component-free upload filename safe for filesystem use."""
 
     cleaned = filename.replace("\\", "/").rsplit("/", 1)[-1]
-    cleaned = "".join(char for char in cleaned if ord(char) >= 32 and ord(char) != 127)
-    previous = None
-    while cleaned != previous:
-        previous = cleaned
-        cleaned = cleaned.strip().strip(".")
-    return cleaned
+    return cleaned.translate(_CONTROL_CHARACTERS).strip(_FILENAME_EDGES)
 
 
-def _decode_headers(raw_headers: list[tuple[bytes, bytes]]) -> dict[str, str]:
-    return {key.decode("latin-1").lower(): value.decode("latin-1") for key, value in raw_headers}
+def _decode_headers(raw_headers: list[tuple[bytes, bytes]]) -> Headers:
+    return Headers((key.decode("latin-1"), value.decode("latin-1")) for key, value in raw_headers)
+
+
+# RFC 6265 whitespace only. A bare strip() also removes bytes such as 0xA0, which would turn a cookie that a browser
+# does not treat as ``__Host-session`` into one of that name.
+_COOKIE_WHITESPACE = " \t"
 
 
 def _parse_cookie_values(cookie_headers: list[str]) -> dict[str, list[str]]:
     cookies: dict[str, list[str]] = {}
     for cookie_header in cookie_headers:
         for chunk in cookie_header.split(";"):
-            item = chunk.strip()
+            item = chunk.strip(_COOKIE_WHITESPACE)
             if not item or "=" not in item:
                 continue
             key, value = item.split("=", 1)
-            name = key.strip()
+            name = key.strip(_COOKIE_WHITESPACE)
             if name:
-                cookies.setdefault(name, []).append(value.strip())
+                cookies.setdefault(name, []).append(value.strip(_COOKIE_WHITESPACE))
     return cookies
 
 
@@ -232,11 +305,7 @@ def _decode_extended_param(value: str) -> str | None:
 
 def _form_codec(charset: str) -> str | None:
     """Return the canonical codec name for an allowed request charset, or ``None``."""
-    try:
-        name = codecs.lookup(charset).name
-    except LookupError, ValueError:  # unknown names, and names containing NUL
-        return None
-    return name if name in _FORM_CHARSETS else None
+    return _FORM_CODECS.get(_charset_key(charset)) if len(charset) <= 40 else None
 
 
 def _parse_content_type(header_value: str | None) -> tuple[str, dict[str, str]]:
@@ -267,6 +336,19 @@ class UploadedFile:
         return self.body.decode(encoding)
 
 
+class MissingFormFieldError(HTTPException, KeyError):
+    """A form field that the handler requires is missing: a ``KeyError`` that is answered with ``400`` if not caught."""
+
+    def __init__(self, key: object) -> None:
+        super().__init__(400, f"Missing form field {key!r}.")
+        self.args = (key,)  # As for any other KeyError.
+        self.key = key
+
+    @override
+    def __reduce__(self) -> tuple[Any, ...]:
+        return type(self), (self.key,)
+
+
 class FormData(Mapping[str, str]):
     """Form fields and uploaded files parsed from a request body."""
 
@@ -282,7 +364,7 @@ class FormData(Mapping[str, str]):
     def __getitem__(self, key: str) -> str:
         values = self._fields.get(key)
         if not values:
-            raise KeyError(key)
+            raise MissingFormFieldError(key)
         return values[0]
 
     @override
@@ -478,7 +560,7 @@ def _parse_multipart_form(
                 filename=_sanitize_filename(filename) or "upload",
                 body=payload,
                 content_type=part_type or "text/plain",
-                headers=headers,
+                headers=Headers(headers),
             )
             files.setdefault(name, []).append(uploaded)
             continue
@@ -494,6 +576,30 @@ def _parse_multipart_form(
         )
         fields.setdefault(name, []).append(value)
     return FormData(fields=fields, files=files)
+
+
+class BodyReceive:
+    """Pass on ASGI messages, and remember whether the application waits, or stopped waiting, for a part of the body.
+
+    How long that takes, and whether it arrives at all, is up to the client.
+    """
+
+    __slots__ = ("_complete", "_receive", "unfinished")
+
+    def __init__(self, receive: Receive) -> None:
+        self._receive = receive
+        self._complete = False
+        self.unfinished = False
+
+    async def __call__(self) -> Message:
+        if self._complete:
+            return await self._receive()
+        self.unfinished = True
+        message = await self._receive()
+        if message.get("type") == "http.request" and not message.get("more_body", False):
+            self._complete = True
+            self.unfinished = False
+        return message
 
 
 @dataclass(slots=True)
@@ -581,7 +687,7 @@ class Request:
             return self._body
 
         max_body = self.scope.get("max_request_body_bytes")
-        body_limit = int(max_body) if isinstance(max_body, int) else None
+        body_limit = max_body if isinstance(max_body, int | float) else None
         configured_timeout = self.scope.get("request_read_timeout_seconds")
         read_timeout = float(configured_timeout) if isinstance(configured_timeout, int | float) else None
         chunks: list[bytes] = []
@@ -626,7 +732,9 @@ class Request:
 
     async def json(self) -> Any:
         try:
-            return json.loads(await self.text(), parse_constant=_reject_json_constant)
+            # A model that may be nested deeper than usual needs JSON that is.
+            depth = _scope_positive_int(self.scope, "max_validation_depth", MAX_JSON_NESTING)
+            return loads_json(await self.text(), max_nesting=max(MAX_JSON_NESTING, depth))
         except (ValueError, RecursionError) as exc:
             raise HTTPException(400, _JSON_BODY_ERROR) from exc
 

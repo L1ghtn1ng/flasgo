@@ -1,10 +1,14 @@
+import difflib
 import importlib
 import logging
+import math
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, cast
+from types import NoneType
+from typing import Any, cast, get_args, get_origin
 
+from ._threads import DEFAULT_WORKER_THREADS
 from .security import (
     SecurityConfig,
     StrictBoolFields,
@@ -57,7 +61,9 @@ class Settings(StrictBoolFields):
     WEBSOCKET_ALLOW_MISSING_ORIGIN: bool = False
     WEBSOCKET_MAX_MESSAGE_BYTES: int = 65_536
     WEBSOCKET_MAX_MESSAGES_PER_MINUTE: int = 120
+    WEBSOCKET_SEND_TIMEOUT_SECONDS: float = 20.0
     SERVER_LIMIT_CONCURRENCY: int = 1_000
+    SYNC_WORKER_THREADS: int = DEFAULT_WORKER_THREADS
     METRICS_ENABLED: bool = False
     METRICS_PATH: str = "/metrics"
     METRICS_BEARER_TOKEN: str | None = None
@@ -149,11 +155,104 @@ class Settings(StrictBoolFields):
         return self.EXTRA.get(key, default)
 
 
+# Settings of other frameworks that have another name here.
+_OTHER_NAMES = {
+    "MAX_CONTENT_LENGTH": "MAX_REQUEST_BODY_BYTES",
+    "DATA_UPLOAD_MAX_MEMORY_SIZE": "MAX_REQUEST_BODY_BYTES",
+    "PERMANENT_SESSION_LIFETIME": "SESSION_COOKIE_MAX_AGE",
+    "SESSION_COOKIE_AGE": "SESSION_COOKIE_MAX_AGE",
+}
+
+
+def misspelled_settings(extra: Mapping[str, Any]) -> dict[str, str]:
+    """Map unknown settings that look like a misspelled Flasgo setting to the right name. They have no effect."""
+    known = {name.replace("_", ""): name for name in Settings.__dataclass_fields__ if name != "EXTRA"}
+    found = {}
+    for name in extra:
+        plain = str(name).upper().replace("_", "")[:100]
+        close = difflib.get_close_matches(plain, known, n=1, cutoff=0.92)
+        meant = _OTHER_NAMES.get(str(name)) or (known[close[0]] if close else None)
+        if meant is not None:
+            found[str(name)] = meant
+    return found
+
+
 type SettingsInput = Settings | Mapping[str, Any] | str | object
 
 
 def load_settings(source: SettingsInput | None) -> Settings:
     """Load and validate settings from an instance, mapping, module name, or object."""
+    settings = _read_settings(source)
+    _reject_ignored_overrides(settings)
+    for name in ("API_VERSION", "API_DESCRIPTION"):  # These only describe the application.
+        if (value := getattr(settings, name)) is None or isinstance(value, int | float):
+            setattr(settings, name, "" if value is None else str(value))
+    _reject_wrong_types(settings)
+    return settings
+
+
+def _secret_text(key: bytes) -> str:
+    """Return the text that a key given as bytes, such as ``os.urandom(32)``, has always been used as.
+
+    Decoding it instead would be another key, which ends every session.
+    """
+    if len(key) < 32:  # The text is longer than the key.
+        raise ValueError("SECRET_KEY must be at least 32 bytes.")
+    return repr(key)
+
+
+# validate_app_config checks these itself, with ValueError.
+_CHECKED_WITH_VALUE_ERROR = {
+    "SESSION_COOKIE_MAX_AGE",
+    "SYNC_WORKER_THREADS",
+    "METRICS_BEARER_TOKEN",
+    "METRICS_EVENT_LOOP_INTERVAL_SECONDS",
+    "OTEL_SERVICE_NAME",
+    "OTEL_SERVICE_VERSION",
+    "OTEL_TRACE_SAMPLE_RATIO",
+    "DOCS_AUTH_BACKEND",
+}
+
+
+# Limits that cannot be lifted, so infinity would have no effect. For the other ones it means that there is no limit.
+_FINITE_LIMITS = {"MAX_MULTIPART_PARTS", "MAX_FORM_FIELDS", "MAX_VALIDATION_DEPTH", "MAX_VALIDATION_WORK", "MAX_VALIDATION_ISSUES"}
+
+
+def _reject_ignored_overrides(settings: Settings) -> None:
+    for cls in type(settings).__mro__:
+        if cls is Settings:
+            break
+        if "__dataclass_fields__" not in cls.__dict__ and (ignored := cls.__dict__.keys() & Settings.__dataclass_fields__.keys()):
+            raise TypeError(
+                f"{cls.__name__} sets {sorted(ignored)}, but its instances keep the defaults. Pass the class itself to "
+                f"Flasgo(settings={cls.__name__}), or add @dataclass and annotations."
+            )
+
+
+def _reject_wrong_types(config: Settings | SecurityConfig) -> None:
+    """Name a setting that has the wrong type, which is often a string from the environment."""
+    for name, item in (Settings if isinstance(config, Settings) else SecurityConfig).__dataclass_fields__.items():
+        value = getattr(config, name)
+        kind, optional = (args[0], True) if (args := get_args(item.type)) and NoneType in args else (item.type, False)
+        kind = get_origin(kind) or kind
+        if name.upper() in _CHECKED_WITH_VALUE_ERROR or (value is None and optional):
+            continue
+        if kind in {int, float}:
+            can_be_lifted = name.upper() not in _FINITE_LIMITS
+            if isinstance(value, float) and not math.isfinite(value) and not (value == math.inf and can_be_lifted):
+                advice = "or float('inf') for no limit" if can_be_lifted else "and can be a large one"
+                raise ValueError(f"{name} must be a finite number, {advice}.")
+            if not isinstance(value, int | float):
+                raise TypeError(f"{name} must be a number, not {type(value).__name__}. Convert it, for example with int(...).")
+        elif name == "SECRET_KEY" and isinstance(value, bytes):
+            continue  # The application may use it as it is. validate_app_config() checks and converts Flasgo's own copy.
+        elif kind is str and not isinstance(value, str):
+            raise TypeError(f"{name} must be a string, not {type(value).__name__}.")
+        elif kind in {set, frozenset, list} and (isinstance(value, str | bytes) or not isinstance(value, Iterable)):
+            raise TypeError(f"{name} must be a set or list of strings, not {type(value).__name__}.")
+
+
+def _read_settings(source: SettingsInput | None) -> Settings:
     if source is None:
         return Settings()
     if isinstance(source, Settings):
@@ -173,6 +272,9 @@ _BEARER_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/-]+=*$")
 
 def validate_app_config(settings: Settings, security: SecurityConfig) -> None:
     """Reject invalid settings and security configuration before the application serves requests."""
+    if isinstance(security.secret_key, bytes):
+        security.secret_key = _secret_text(security.secret_key)
+    _reject_wrong_types(security)  # An application can pass its own, which load_settings() has not checked.
     if not security.secret_key:
         raise ValueError("SECRET_KEY must be configured. Set it to a long random value before starting Flasgo.")
     if security.secret_key == _INSECURE_SENTINEL:
@@ -251,8 +353,13 @@ def validate_app_config(settings: Settings, security: SecurityConfig) -> None:
         raise ValueError("WEBSOCKET_MAX_MESSAGE_BYTES must be greater than 0.")
     if settings.WEBSOCKET_MAX_MESSAGES_PER_MINUTE <= 0:
         raise ValueError("WEBSOCKET_MAX_MESSAGES_PER_MINUTE must be greater than 0.")
+    if settings.WEBSOCKET_SEND_TIMEOUT_SECONDS <= 0:
+        raise ValueError("WEBSOCKET_SEND_TIMEOUT_SECONDS must be greater than 0.")
     if settings.SERVER_LIMIT_CONCURRENCY <= 0:
         raise ValueError("SERVER_LIMIT_CONCURRENCY must be greater than 0.")
+    threads = settings.SYNC_WORKER_THREADS
+    if isinstance(threads, bool) or not isinstance(threads, int) or threads <= 0:
+        raise ValueError("SYNC_WORKER_THREADS must be a positive integer.")
     for origin in settings.WEBSOCKET_ALLOWED_ORIGINS:
         if canonical_origin(origin) is None:
             raise ValueError("WEBSOCKET_ALLOWED_ORIGINS entries must be exact http:// or https:// origins without paths.")

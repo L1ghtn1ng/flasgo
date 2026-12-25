@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ from flasgo import (
     session,
 )
 from flasgo.exceptions import HTTPException
-from flasgo.ratelimit import RateLimitRule
+from flasgo.ratelimit import SHARED_SCOPES_KEY, RateLimitRule, SharedScope
 from flasgo.request import Request
 
 
@@ -396,3 +397,132 @@ def test_memory_store_capacity_recovers_when_the_earliest_entry_expires(monkeypa
         assert await store.create("new", b"4", ttl=100)
 
     asyncio.run(run())
+
+
+def test_redis_scopes_have_separate_capacity_and_count_ipv6_networks(redis_url: str) -> None:
+    """One route's clients, or one IPv6 host, must not use up the keys of every other rate-limited route."""
+
+    async def main() -> None:
+        store = RedisStore.from_url(redis_url, namespace="capacity-" + uuid4().hex)
+        limiter = RedisRateLimiter(store, max_keys=2)
+        search, login = RateLimitRule(100, 3600, scope="search"), RateLimitRule(100, 60, scope="login")
+
+        async def allowed(rule: RateLimitRule, client: str) -> bool:
+            return (await limiter.check(rule, request_for(client), endpoint_id="unused")).allowed
+
+        try:
+            assert all([await allowed(search, f"2001:db8:0:1::{index:x}") for index in range(10)])
+            assert await allowed(search, "198.51.100.1")
+            assert not await allowed(search, "not-an-address")
+            assert await allowed(login, "not-an-address")
+            both = await limiter.check_batch([(search, "unused"), (login, "unused")], request_for("another-name"))
+            assert [decision.allowed for decision in both] == [False, False]
+        finally:
+            await store.aclose()
+
+    asyncio.run(main())
+
+
+def test_redis_counts_new_clients_by_network_when_a_scope_is_full(redis_url: str) -> None:
+    async def main() -> None:
+        store = RedisStore.from_url(redis_url, namespace="networks-" + uuid4().hex)
+        limiter = RedisRateLimiter(store, max_keys=3)
+        rule = RateLimitRule(2, 60, scope="login")
+        by_user = RateLimitRule(2, 60, scope="login", key_func=lambda request: "user")
+        other = RateLimitRule(100, 60, scope="other")
+
+        async def allowed(client: str, rule: RateLimitRule = rule) -> bool:
+            return (await limiter.check(rule, request_for(client), endpoint_id="unused")).allowed
+
+        try:
+            assert [await allowed(f"2001:db8:0:{index:x}::1") for index in range(6)] == [True] * 5 + [False]
+            assert await allowed("2001:db8:0:1::1")  # Has a bucket of its own.
+            assert [await allowed("198.51.100.7") for _ in range(3)] == [True, True, False]
+            assert not await allowed("198.51.100.7", by_user)  # Not counted by address.
+            both = await limiter.check_batch([(other, "unused"), (rule, "unused")], request_for("203.0.113.1"))
+            assert [(item.allowed, item.remaining) for item in both] == [(True, 99), (True, 1)]
+            assert not await allowed("192.0.2.1")  # Three networks are tracked too.
+        finally:
+            await store.aclose()
+
+    asyncio.run(main())
+
+
+def test_redis_shared_scope_remembers_requests_for_its_longest_window(redis_url: str) -> None:
+    """A short limit must not discard requests that a longer limit in the same scope still counts."""
+
+    async def main() -> None:
+        store = RedisStore.from_url(redis_url, namespace="windows-" + uuid4().hex)
+        limiter = RedisRateLimiter(store)
+        search, export = RateLimitRule(10, 0.05, scope="api"), RateLimitRule(3, 60, scope="api")
+        request = request_for("198.51.100.1")
+        request.scope[SHARED_SCOPES_KEY] = {"api": SharedScope(60, 10)}
+        try:
+            for _ in range(3):
+                assert (await limiter.check(search, request, endpoint_id="unused")).allowed
+                await asyncio.sleep(0.06)
+            assert (await limiter.check(search, request, endpoint_id="unused")).remaining == 9
+            assert not (await limiter.check(export, request, endpoint_id="unused")).allowed
+            # Only as many requests are kept as the largest quota can count.
+            for _ in range(2):
+                for _ in range(9):
+                    assert (await limiter.check(search, request, endpoint_id="unused")).allowed
+                await asyncio.sleep(0.06)
+            bucket = store.key("ratelimit:" + json.dumps(["api", "198.51.100.1"]))
+            assert await store.client.zcard(bucket) == 10
+
+            # Without an application the limiter does not know the other rules, so it must not discard anything.
+            direct = request_for("198.51.100.2")
+            for _ in range(2):
+                assert (await limiter.check(export, direct, endpoint_id="unused")).allowed
+            await asyncio.sleep(0.06)
+            assert (await limiter.check(RateLimitRule(1, 0.05, scope="api"), direct, endpoint_id="unused")).allowed
+            assert not (await limiter.check(export, direct, endpoint_id="unused")).allowed
+        finally:
+            await store.aclose()
+
+    asyncio.run(main())
+
+
+def test_redis_quota_holds_when_processes_know_different_limits(redis_url: str) -> None:
+    """A process that knows only a small limit must not discard what a larger limit elsewhere still counts."""
+
+    async def main() -> None:
+        store = RedisStore.from_url(redis_url, namespace="mixed-" + uuid4().hex)
+        limiter = RedisRateLimiter(store)
+        small, large = RateLimitRule(2, 0.02, scope="api"), RateLimitRule(6, 60, scope="api")
+
+        async def allowed(rule: RateLimitRule, client: str) -> bool:
+            request = request_for(client)
+            request.scope[SHARED_SCOPES_KEY] = {"api": SharedScope(rule.window_seconds, rule.requests)}
+            return (await limiter.check(rule, request, endpoint_id="unused")).allowed
+
+        try:
+            results = []
+            for _ in range(6):
+                results.append(await allowed(large, "198.51.100.1"))
+                await asyncio.sleep(0.03)
+                assert await allowed(small, "198.51.100.1")
+            assert results == [True] * 3 + [False] * 3
+
+            # A bucket from a version that stored no quota: its entries may belong to any limit.
+            assert [await allowed(large, "198.51.100.2") for _ in range(5)] == [True] * 5
+            await store.client.delete(store.key("ratelimit:" + json.dumps(["api", "198.51.100.2"])) + ":quota")
+            await asyncio.sleep(0.03)
+            assert await allowed(small, "198.51.100.2")
+            assert not await allowed(large, "198.51.100.2")
+
+            # A bucket that such a version has written to since a quota was stored, which the old quota must not shorten.
+            other = RateLimitRule(3, 5, scope="api")
+            assert await allowed(other, "198.51.100.3")
+            bucket = store.key("ratelimit:" + json.dumps(["api", "198.51.100.3"]))
+            earlier = time.time() * 1000 - 10_000
+            await store.client.zadd(bucket, {f"old-{index}": earlier + index for index in range(5)})
+            await store.client.pexpire(bucket, 60_000)
+            await store.client.set(bucket + ":window", 60_000, px=60_000)
+            assert await allowed(other, "198.51.100.3")
+            assert not await allowed(large, "198.51.100.3")
+        finally:
+            await store.aclose()
+
+    asyncio.run(main())

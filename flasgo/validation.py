@@ -1,14 +1,34 @@
 import inspect
+import json
 import math
 import re
+import secrets
+import time
 import types
 import weakref
-from annotationlib import Format
-from collections.abc import Mapping, Sequence
+from abc import ABCMeta
+from annotationlib import Format, ForwardRef
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import MISSING, dataclass, fields, is_dataclass
 from datetime import date, datetime
 from enum import Enum
-from typing import Annotated, Any, Literal, Union, cast, get_args, get_origin, get_type_hints
+from typing import (
+    Annotated,
+    Any,
+    Final,
+    Literal,
+    NewType,
+    TypeAliasType,
+    TypeVar,
+    TypeVarTuple,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+    is_protocol,
+    is_typeddict,
+)
 from uuid import UUID
 
 from ._request import FormData, UploadedFile
@@ -16,16 +36,24 @@ from ._request import FormData, UploadedFile
 type LocationPart = str | int
 
 _LOCATION_PART_MAX_LENGTH = 64
+# Longer than any valid date, datetime, or UUID. The parsers' cost grows with length, which the work budget ignores.
+_SCALAR_TEXT_MAX_LENGTH = 64
+# Unknown keys beyond this many per object count as work: a union can report the same keys on every visit.
+_FREE_UNKNOWN_KEYS = 32
+_UNPRINTABLE_RE = re.compile(r"[^ -~]")
+# Integer and UUID hashes are predictable, so a client can choose items that all collide in a set.
+_MAX_EQUAL_HASHES = 16
+_HASH_SECRET = secrets.randbits(61)
+_COLLECTIONS = (list, set, frozenset, tuple, Sequence)
 
 
 def _safe_location_part(value: object) -> str:
     """Return a printable, bounded location component derived from request-controlled keys."""
 
     text = str(value)
-    cleaned = "".join(char if 32 <= ord(char) < 127 else "?" for char in text)
-    if len(cleaned) > _LOCATION_PART_MAX_LENGTH:
-        cleaned = cleaned[:_LOCATION_PART_MAX_LENGTH] + "..."
-    return cleaned
+    # Cut first: a union can visit the same key thousands of times, so the cost must not depend on its length.
+    cleaned = _UNPRINTABLE_RE.sub("?", text[:_LOCATION_PART_MAX_LENGTH])
+    return cleaned + "..." if len(text) > _LOCATION_PART_MAX_LENGTH else cleaned
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,10 +155,14 @@ def validate_text_values(
 def is_collection_annotation(annotation: object) -> bool:
     """Return whether an annotation contains a supported collection type."""
 
+    return _is_collection(annotation, [])
+
+
+def _is_collection(annotation: object, aliases: list[object]) -> bool:
+    if is_recursive_alias(annotation, aliases):
+        return False
     annotation = _unwrap_annotated(annotation)
-    if get_origin(annotation) in {list, set, tuple}:
-        return True
-    return any(is_collection_annotation(member) for member in get_args(annotation))
+    return _collection_origin(annotation) is not None or any(_is_collection(member, aliases) for member in get_args(annotation))
 
 
 def validate_form_model(
@@ -177,10 +209,12 @@ def validate_form_model(
             )
             continue
         try:
+            if file_annotation is None and raw_files and not raw_values:
+                raise _problem(("form", model_field.name), "type_error", "Expected a text field, not a file.")
             if file_annotation is not None:
                 if raw_values:
                     raise _problem(("form", model_field.name), "type_error", "Expected an uploaded file.")
-                if file_origin in {list, set, tuple}:
+                if file_origin in _COLLECTIONS:
                     values[model_field.name] = _file_collection_value(
                         file_annotation, file_origin, raw_files, location=("form", model_field.name)
                     )
@@ -236,18 +270,27 @@ def to_jsonable(value: object) -> object:
     return value
 
 
-def contains_uploaded_file(annotation: object, *, _seen: set[type[Any]] | None = None) -> bool:
+def contains_uploaded_file(
+    annotation: object,
+    *,
+    _seen: set[type[Any]] | None = None,
+    _aliases: list[object] | None = None,
+) -> bool:
+    aliases = _aliases if _aliases is not None else []
+    if is_recursive_alias(annotation, aliases):
+        return False
     annotation = _unwrap_annotated(annotation)
     if annotation is UploadedFile:
         return True
     if is_dataclass(annotation) and isinstance(annotation, type):
-        seen = _seen or set()
+        seen = _seen if _seen is not None else set()
         if annotation in seen:
             return False
         seen.add(annotation)
         hints = _model_hints(annotation)
-        return any(contains_uploaded_file(hints.get(item.name, item.type), _seen=seen) for item in fields(annotation) if item.init)
-    return any(contains_uploaded_file(item, _seen=_seen) for item in get_args(annotation))
+        input_types = [hints.get(item.name, item.type) for item in fields(annotation) if item.init]
+        return any(contains_uploaded_file(item, _seen=seen, _aliases=aliases) for item in input_types)
+    return any(contains_uploaded_file(item, _seen=_seen, _aliases=aliases) for item in get_args(annotation))
 
 
 class SchemaRegistry:
@@ -255,9 +298,17 @@ class SchemaRegistry:
         self.schemas: dict[str, dict[str, Any]] = {}
         self._names: dict[tuple[type[Any], bool], str] = {}
         self._building: set[tuple[type[Any], bool]] = set()
+        self._aliases: list[object] = []
         self.validation_error_name: str | None = None
 
     def schema_for(self, annotation: object, *, input_model: bool = False) -> dict[str, Any]:
+        if is_type_alias(annotation):
+            if is_recursive_alias(annotation, self._aliases):
+                return {}  # Nested values of a recursive alias are described as any JSON.
+            try:
+                return self.schema_for(expand_type_alias(annotation), input_model=input_model)
+            finally:
+                self._aliases.pop()
         annotation = _unwrap_annotated(annotation)
         if annotation is inspect.Signature.empty or annotation is Any or annotation is object:
             return {}
@@ -282,20 +333,20 @@ class SchemaRegistry:
         if annotation is UploadedFile:
             return {"type": "string", "format": "binary"}
         if isinstance(annotation, type) and issubclass(annotation, Enum):
-            values = [member.value for member in annotation]
+            values = _json_values(member.value for member in annotation)
             base = _enum_type_schema(values, registry=self, input_model=input_model)
-            return {**base, "enum": values}
+            return {**base, "enum": values} if values else {}
         if is_dataclass(annotation) and isinstance(annotation, type):
             return self._dataclass_schema(annotation, input_model=input_model)
 
-        origin = get_origin(annotation)
+        origin = _collection_origin(annotation) or get_origin(annotation)
         args = get_args(annotation)
-        if origin in {list, set}:
+        if origin in {list, set, frozenset, Sequence}:
             schema: dict[str, Any] = {
                 "type": "array",
                 "items": self.schema_for(args[0] if args else Any, input_model=input_model),
             }
-            if origin is set:
+            if origin in {set, frozenset}:
                 schema["uniqueItems"] = True
             return schema
         if origin is tuple:
@@ -319,9 +370,9 @@ class SchemaRegistry:
                 "additionalProperties": self.schema_for(value_type, input_model=input_model),
             }
         if origin is Literal:
-            values = list(args)
+            values = _json_values(args)
             base = _enum_type_schema(values, registry=self, input_model=input_model)
-            return {**base, "enum": values}
+            return {**base, "enum": values} if values else {}
         if origin is Union:
             return {"anyOf": [self.schema_for(arg, input_model=input_model) for arg in args]}
         return {}
@@ -407,9 +458,13 @@ def _validate_value(
         input_fields = tuple(item for item in fields(annotation) if item.init)
         known = {item.name for item in input_fields}
         issues: list[ValidationIssue] = []
+        unknown = 0
         for key in mapped_value:
             if key in known:
                 continue
+            unknown += 1
+            if unknown > _FREE_UNKNOWN_KEYS:
+                budget.consume(location=location, depth=depth)
             if not extend_validation_issues(
                 issues,
                 (ValidationIssue((*location, _safe_location_part(key)), "unknown_field", "Unknown field."),),
@@ -451,7 +506,7 @@ def _validate_value(
             # A model's __post_init__ may reject a combination of individually valid fields.
             raise _problem(location, "value_error", "Value is not valid for this model.") from exc
 
-    origin = get_origin(annotation)
+    origin = _collection_origin(annotation) or get_origin(annotation)
     args = get_args(annotation)
     if origin is Union:
         failures: list[_InvalidValue] = []
@@ -494,8 +549,8 @@ def _validate_value(
                 if converted == allowed and type(converted) is type(allowed):
                     return converted
         raise _problem(location, "literal_error", f"Expected one of: {', '.join(map(str, args))}.")
-    if origin in {list, set, tuple}:
-        if not isinstance(value, list | tuple | set) or (origin is tuple and isinstance(value, set)):
+    if origin in _COLLECTIONS:
+        if not isinstance(value, list | tuple | set | frozenset) or (origin is tuple and isinstance(value, set | frozenset)):
             raise _problem(location, "type_error", "Expected an array.")
         fixed_tuple = origin is tuple and bool(args) and not (len(args) == 2 and args[1] is Ellipsis)
         if fixed_tuple and len(value) != len(args):
@@ -524,7 +579,7 @@ def _validate_value(
         if issues:
             raise _InvalidValue(issues)
         try:
-            return _collection_value(origin, items)
+            return _collection_value(origin, items, location=location)
         except TypeError as exc:
             # set[Model] with an unhashable (eq=True, non-frozen) dataclass item.
             raise _problem(location, "type_error", "Set items must be hashable.") from exc
@@ -532,7 +587,7 @@ def _validate_value(
         if not isinstance(value, Mapping):
             raise _problem(location, "type_error", "Expected an object.")
         key_type, item_type = args if len(args) == 2 else (str, Any)
-        if key_type is not str:
+        if _unwrap_annotated(key_type) not in {str, Any}:
             raise _problem(location, "type_error", "Only string-keyed mappings are supported.")
         result: dict[str, object] = {}
         issues = []
@@ -620,7 +675,7 @@ def _validate_value(
         if isinstance(value, UUID):
             return value
         try:
-            if isinstance(value, str):
+            if isinstance(value, str) and len(value) <= _SCALAR_TEXT_MAX_LENGTH:
                 return UUID(value)
         except ValueError as exc:
             raise _problem(location, "uuid_error", "Expected a UUID.") from exc
@@ -628,7 +683,7 @@ def _validate_value(
     if annotation is date:
         if isinstance(value, date):
             return value
-        if isinstance(value, str):
+        if isinstance(value, str) and len(value) <= _SCALAR_TEXT_MAX_LENGTH:
             try:
                 return date.fromisoformat(value)
             except ValueError as exc:
@@ -637,7 +692,7 @@ def _validate_value(
     if annotation is datetime:
         if isinstance(value, datetime):
             return value
-        if isinstance(value, str):
+        if isinstance(value, str) and len(value) <= _SCALAR_TEXT_MAX_LENGTH:
             try:
                 return datetime.fromisoformat(value)
             except ValueError as exc:
@@ -733,7 +788,7 @@ def _uploaded_file_annotation(annotation: object) -> object | None:
         if len(non_null) == 1:
             return _uploaded_file_annotation(non_null[0])
         return None
-    if origin in {list, set, tuple} and any(contains_uploaded_file(item) for item in args):
+    if origin in _COLLECTIONS and any(contains_uploaded_file(item) for item in args):
         return annotation
     return None
 
@@ -754,7 +809,7 @@ def _file_collection_value(
     for index in range(len(files)):
         if not _accepts_uploaded_file(args[index] if fixed_tuple else item_type):
             raise _problem((*location, index), "type_error", "Expected an uploaded file.")
-    return _collection_value(origin, files)
+    return _collection_value(origin, files, location=location)
 
 
 def _accepts_uploaded_file(annotation: object) -> bool:
@@ -764,26 +819,197 @@ def _accepts_uploaded_file(annotation: object) -> bool:
     return get_origin(annotation) is Union and any(_accepts_uploaded_file(item) for item in get_args(annotation))
 
 
-def _collection_value(origin: object, values: Sequence[object]) -> object:
+def _collection_value(origin: object, values: Sequence[object], *, location: tuple[LocationPart, ...]) -> object:
     if origin is set:
-        return set(values)
+        return _bounded_set(values, location=location)
+    if origin is frozenset:
+        return frozenset(_bounded_set(values, location=location))
     if origin is tuple:
         return tuple(values)
     return list(values)
 
 
+def _bounded_set(values: Sequence[object], *, location: tuple[LocationPart, ...]) -> set[object]:
+    """Build a set, refusing items chosen to share one hash, which would take quadratic time."""
+    result: set[object] = set()
+    per_hash: dict[int, int] = {}
+    for item in values:
+        size = len(result)
+        result.add(item)
+        if len(result) != size:
+            # Hashed again with a secret, or a client could choose hashes that collide in this dictionary instead.
+            key = hash((hash(item), _HASH_SECRET))
+            per_hash[key] = per_hash.get(key, 0) + 1
+            if per_hash[key] > _MAX_EQUAL_HASHES:
+                raise _problem(location, "validation_limit", "Set items could not be processed.")
+    return result
+
+
+_MAX_ALIAS_USES = 8
+
+
+def is_type_alias(annotation: object) -> bool:
+    """Return whether an annotation is a ``type`` alias, or a generic one with arguments such as ``Page[int]``."""
+    return isinstance(annotation, TypeAliasType) or isinstance(get_origin(annotation), TypeAliasType)
+
+
+def expand_type_alias(annotation: object) -> object:
+    """Return what a ``type`` alias stands for, with its arguments filled in. Aliases inside it are kept."""
+    for _ in range(1000):
+        if not is_type_alias(annotation):
+            return annotation
+        alias = cast(TypeAliasType, annotation if isinstance(annotation, TypeAliasType) else get_origin(annotation))
+        annotation = _fill_in(alias.__value__, _alias_arguments(alias, get_args(annotation)))
+    raise TypeError(f"The type alias {annotation} only refers to itself.")
+
+
+def _fill_in(annotation: Any, given: dict[object, tuple[Any, ...]]) -> Any:
+    """Replace type parameters in an annotation."""
+    if isinstance(annotation, TypeVar):
+        return given.get(annotation, (annotation,))[0]
+    parameters = getattr(annotation, "__parameters__", ()) if given else ()
+    if not parameters:
+        return annotation
+    return annotation[tuple(argument for item in parameters for argument in given.get(item, (item,)))]
+
+
+def _alias_arguments(alias: TypeAliasType, arguments: tuple[Any, ...]) -> dict[object, tuple[Any, ...]]:
+    """Match an alias's type parameters with its arguments. ``*Ts`` takes those that the others leave over."""
+    given: dict[object, tuple[Any, ...]] = {}
+    remaining = list(arguments)
+    parameters = alias.__type_params__
+    for index, parameter in enumerate(parameters):
+        if isinstance(parameter, TypeVarTuple) and arguments:
+            count = max(0, len(remaining) - (len(parameters) - index - 1))
+            given[parameter] = tuple(remaining[:count])
+            del remaining[:count]
+        elif remaining:
+            given[parameter] = (remaining.pop(0),)
+        elif parameter.has_default():
+            default = _fill_in(parameter.__default__, given)  # It may use the parameters before it.
+            given[parameter] = get_args(default) if isinstance(parameter, TypeVarTuple) else (default,)
+    return given
+
+
 def _unwrap_annotated(annotation: object) -> object:
-    return get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
+    """Return the type behind ``Annotated``, ``Final``, ``NewType``, and ``type`` aliases."""
+    if type(annotation) is type:  # An ordinary class. This runs for every value in a request.
+        return annotation
+    while True:
+        if isinstance(annotation, NewType):
+            annotation = annotation.__supertype__
+        elif is_type_alias(annotation):
+            annotation = expand_type_alias(annotation)
+        elif get_origin(annotation) in {Annotated, Final}:
+            annotation = get_args(annotation)[0]
+        else:
+            return annotation
+
+
+def is_recursive_alias(annotation: object, aliases: list[object]) -> bool:
+    """Record ``annotation`` if it is a ``type`` alias, and return whether it was recorded before."""
+    if not is_type_alias(annotation):
+        return False
+    # An alias that contains itself with other arguments never repeats exactly, so its uses are limited.
+    alias = get_origin(annotation) or annotation
+    if annotation in aliases or sum((get_origin(item) or item) is alias for item in aliases) >= _MAX_ALIAS_USES:
+        return True
+    aliases.append(annotation)
+    return False
+
+
+def _collection_origin(annotation: object) -> object | None:
+    """Return the collection type an unwrapped annotation declares, with or without item types."""
+    if type(annotation) is type:
+        return annotation if annotation in _COLLECTIONS else None
+    origin = annotation if isinstance(annotation, type) and get_origin(annotation) is None else get_origin(annotation)
+    return next((item for item in _COLLECTIONS if origin is item), None)
+
+
+# JSON value types, which any abstract type accepted by ``isinstance`` must cover to be usable.
+_JSON_TYPES = (str, int, float, bool, list, dict)
+_SCALAR_TYPES = (str, int, float, bool, UUID, date, datetime, UploadedFile)
+
+
+def unsupported_request_type(annotation: object) -> str | None:
+    """Return the name of the first type in ``annotation`` that no request value can satisfy, or ``None``.
+
+    Model fields with a default are ignored, because a request may leave them out.
+    """
+    return _unsupported(annotation, [], set())
+
+
+def _unsupported(annotation: object, aliases: list[object], models: set[type[Any]]) -> str | None:
+    if is_recursive_alias(annotation, aliases):
+        return None
+    annotation = _unwrap_annotated(annotation)
+    if annotation in (Any, object, None, types.NoneType, inspect.Signature.empty) or isinstance(annotation, str | ForwardRef):
+        return None
+    if annotation in _SCALAR_TYPES:
+        return None
+    name = getattr(annotation, "__name__", None) or str(annotation)
+    args = get_args(annotation)
+    if is_dataclass(annotation) and isinstance(annotation, type):
+        if annotation in models:
+            return None
+        models.add(annotation)
+        # Routes are registered while the module is loading, so a missing name may exist before the first request.
+        hints = _model_hints(annotation, keep_partial=False)
+        input_fields = [item for item in fields(annotation) if item.init]
+        for item in input_fields:
+            if item.default is MISSING and item.default_factory is MISSING:
+                found = _unsupported(hints.get(item.name, item.type), aliases, models)
+                if found is not None:
+                    return found
+        known = {item.name for item in input_fields}
+        parameters = inspect.signature(annotation, annotation_format=Format.FORWARDREF).parameters.values()
+        extra = [item.name for item in parameters if item.default is item.empty and item.kind not in _VARIADIC and item.name not in known]
+        # For example a required InitVar, which is not a field and is therefore never read from the request.
+        return f"{name} (its constructor needs {extra[0]!r}, which is not a field)" if extra else None
+    origin = get_origin(annotation)
+    if origin is Literal or (isinstance(annotation, type) and issubclass(annotation, Enum)):
+        return None
+    if origin is Union:
+        found = [_unsupported(item, aliases, models) for item in args]
+        return None if None in found else found[0]
+    if _collection_origin(annotation) is tuple and args and args[-1] is not Ellipsis:
+        return next((found for item in args if (found := _unsupported(item, aliases, models))), None)
+    if _collection_origin(annotation) is not None:
+        return None  # An empty array is valid whatever the item type is.
+    if origin in {dict, Mapping}:
+        return f"{annotation} (mappings need str keys)" if args and _unwrap_annotated(args[0]) not in {str, Any} else None
+    if isinstance(annotation, type) and origin is None and _accepts_json(annotation):
+        return None
+    return str(name)
+
+
+def _accepts_json(annotation: type[Any]) -> bool:
+    """Return whether ``isinstance(value, annotation)`` can hold for a value read from JSON."""
+    if is_typeddict(annotation):
+        return False
+    if is_protocol(annotation):
+        return bool(getattr(annotation, "_is_runtime_protocol", False))
+    check = type(annotation).__instancecheck__
+    if check is not type.__instancecheck__ and check is not ABCMeta.__instancecheck__:
+        return True  # The class decides for itself.
+    return any(issubclass(item, annotation) for item in _JSON_TYPES)
+
+
+_VARIADIC = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
 
 
 # Plain ASCII decimal text only: int()/float() also accept "1_000", surrounding spaces, and non-ASCII digits.
 _INTEGER_TEXT = re.compile(r"[+-]?[0-9]+")
 _FLOAT_TEXT = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _MODEL_HINTS: weakref.WeakKeyDictionary[type[Any], dict[str, object]] = weakref.WeakKeyDictionary()
+# Incomplete resolutions, with the time until which they are used.
+_PARTIAL_MODEL_HINTS: weakref.WeakKeyDictionary[type[Any], tuple[float, dict[str, object]]] = weakref.WeakKeyDictionary()
 
 
-def _model_hints(model: type[Any]) -> dict[str, object]:
+def _model_hints(model: type[Any], *, keep_partial: bool = True) -> dict[str, object]:
     """Resolve a model's field annotations, caching complete resolutions per class.
+
+    ``keep_partial`` tells whether to keep an incomplete resolution for a moment, too.
 
     One unresolvable annotation (for example a name imported only under ``TYPE_CHECKING``) must not discard the
     others, so fall back to ``FORWARDREF`` and leave only that field as a ``ForwardRef``.
@@ -791,16 +1017,35 @@ def _model_hints(model: type[Any]) -> dict[str, object]:
     cached = _MODEL_HINTS.get(model)
     if cached is not None:
         return cached
+    expiry, partial_hints = _PARTIAL_MODEL_HINTS.get(model, (0.0, {}))
+    if time.monotonic() < expiry:
+        return partial_hints
     try:
         hints = get_type_hints(model, include_extras=True)
     except NameError, TypeError:
         try:
-            # Partial results are not cached: the missing name may be defined later in the module.
-            return get_type_hints(model, include_extras=True, format=Format.FORWARDREF)
+            hints = get_type_hints(model, include_extras=True, format=Format.FORWARDREF)
         except NameError, TypeError:
-            return {}
+            hints = {}
+        # The missing name may be defined later in the module, so try again, but not for every object in a request.
+        if keep_partial:
+            _PARTIAL_MODEL_HINTS[model] = (time.monotonic() + 1, hints)
+        return hints
     _MODEL_HINTS[model] = hints
     return hints
+
+
+def _json_values(values: Iterable[object]) -> list[object]:
+    """Convert enum and literal values for a schema, leaving out those that JSON cannot represent."""
+    converted: list[object] = []
+    for value in values:
+        item = to_jsonable(value)
+        try:
+            json.dumps(item, allow_nan=False)
+        except TypeError, ValueError:
+            continue
+        converted.append(item)
+    return converted
 
 
 def _enum_type_schema(

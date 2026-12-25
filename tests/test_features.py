@@ -99,7 +99,7 @@ def test_static_files_serve_assets_with_caching_headers(tmp_path: Path) -> None:
     response = client.get("/static/site.css")
 
     assert response.status_code == 200
-    assert response.headers["content-type"] == "text/css"
+    assert response.headers["content-type"] == "text/css; charset=utf-8"
     assert response.headers["cache-control"] == "public, max-age=86400"
     assert "etag" in response.headers
     assert response.body == b"body{color:black;}"
@@ -197,8 +197,8 @@ def test_static_get_reads_bounded_chunks(tmp_path: Path, monkeypatch: pytest.Mon
     observed_sizes: list[int] = []
     original_read = staticfiles_module._read_static_chunk
 
-    def tracked_read(handle: Any) -> bytes:
-        chunk = original_read(handle)
+    def tracked_read(handle: Any, limit: int) -> bytes:
+        chunk = original_read(handle, limit)
         observed_sizes.append(len(chunk))
         return chunk
 
@@ -206,7 +206,7 @@ def test_static_get_reads_bounded_chunks(tmp_path: Path, monkeypatch: pytest.Mon
     response = Flasgo(settings={"CSRF_ENABLED": False}, static_folder=static_dir).test_client().get("/static/large.bin")
 
     assert response.body == payload
-    assert observed_sizes == [staticfiles_module._STREAM_CHUNK_SIZE, 1, 0]
+    assert observed_sizes == [staticfiles_module._STREAM_CHUNK_SIZE, 1]
 
 
 def test_static_get_uses_metadata_from_the_streamed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -375,7 +375,7 @@ def test_request_cookies_read_every_cookie_header_first_value_wins() -> None:
         ("data.tar.bz2", "application/x-bzip2", None),
         ("data.xz", "application/x-xz", None),
         ("logo.svgz", "image/svg+xml", "gzip"),
-        ("site.css.gz", "text/css", "gzip"),
+        ("site.css.gz", "text/css; charset=utf-8", "gzip"),
     ],
 )
 def test_static_archives_are_not_served_with_content_encoding(
@@ -399,7 +399,7 @@ def test_static_content_type_comes_from_the_requested_name(tmp_path: Path) -> No
     (static_dir / "app.js").symlink_to(static_dir / "build" / "app.js.3f2a")
     app = Flasgo(static_folder=static_dir)
 
-    assert app.test_client().get("/static/app.js").headers["content-type"] == "text/javascript"
+    assert app.test_client().get("/static/app.js").headers["content-type"] == "text/javascript; charset=utf-8"
 
 
 def test_static_if_none_match_uses_weak_comparison_lists_and_wildcard(tmp_path: Path) -> None:

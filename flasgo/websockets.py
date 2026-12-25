@@ -1,4 +1,6 @@
+import asyncio
 import json
+import math
 import re
 import time
 from collections import deque
@@ -6,7 +8,8 @@ from collections.abc import AsyncIterator, Mapping
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any
 
-from ._request import _reject_json_constant, parse_query_params
+from ._headers import Headers
+from ._request import loads_json, parse_query_params
 from .response import _validate_set_cookie
 from .types import Message, Receive, Scope, Send
 
@@ -52,12 +55,15 @@ class WebSocket:
         *,
         max_message_bytes: int,
         max_messages_per_minute: int,
+        send_timeout: float = 20.0,
     ) -> None:
         self.scope = scope
         self._receive = receive
         self._send = send
         self._max_message_bytes = max_message_bytes
         self._max_messages_per_minute = max_messages_per_minute
+        self._send_timeout = None if send_timeout == math.inf else send_timeout
+        self._receiving: asyncio.Timeout | None = None
         self._message_times: deque[float] = deque()
         self._client_state = _ClientState.CONNECTING
         self._application_state = _ApplicationState.CONNECTING
@@ -66,6 +72,7 @@ class WebSocket:
         self.state: dict[str, Any] = {}
         self.close_code: int | None = None
         self.close_reason = ""
+        self._closed_by: asyncio.Task[Any] | None = None
 
     @property
     def accepted(self) -> bool:
@@ -140,10 +147,10 @@ class WebSocket:
         message = await self._receive_message()
         text = message.get("text")
         if not isinstance(text, str):
-            await self.close(1003, "Text message required")
+            await self._close_for_client(1003, "Text message required")
             raise WebSocketDisconnect(1003, "Text message required")
         if len(text.encode("utf-8")) > self._max_message_bytes:
-            await self.close(1009, "Message too large")
+            await self._close_for_client(1009, "Message too large")
             raise WebSocketDisconnect(1009, "Message too large")
         return text
 
@@ -151,18 +158,18 @@ class WebSocket:
         message = await self._receive_message()
         payload = message.get("bytes")
         if not isinstance(payload, bytes):
-            await self.close(1003, "Binary message required")
+            await self._close_for_client(1003, "Binary message required")
             raise WebSocketDisconnect(1003, "Binary message required")
         if len(payload) > self._max_message_bytes:
-            await self.close(1009, "Message too large")
+            await self._close_for_client(1009, "Message too large")
             raise WebSocketDisconnect(1009, "Message too large")
         return payload
 
     async def receive_json(self) -> Any:
         try:
-            return json.loads(await self.receive_text(), parse_constant=_reject_json_constant)
+            return loads_json(await self.receive_text())
         except (ValueError, RecursionError) as exc:
-            await self.close(1007, "Invalid JSON")
+            await self._close_for_client(1007, "Invalid JSON")
             raise WebSocketDisconnect(1007, "Invalid JSON") from exc
 
     async def send_text(self, value: str) -> None:
@@ -172,7 +179,9 @@ class WebSocket:
         await self._send_message({"type": "websocket.send", "bytes": value})
 
     async def send_json(self, value: Any) -> None:
-        await self.send_text(json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False))
+        text = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        # A lone surrogate cannot be encoded; replace it instead of failing the connection.
+        await self.send_text(text.encode("utf-8", "replace").decode("utf-8"))
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         if self._application_state is _ApplicationState.DISCONNECTED:
@@ -185,6 +194,19 @@ class WebSocket:
         self.close_code = code
         self.close_reason = reason
         self._application_state = _ApplicationState.DISCONNECTED
+        self._closed_by = asyncio.current_task()
+
+    async def _close_for_client(self, code: int, reason: str) -> None:
+        """Close because of what the client sent; tasks that send to this object see a client that left."""
+        # Before the send, which waits while the client does not read and lets other tasks run.
+        self._mark_client_gone(code, reason)
+        await self._safe_send({"type": "websocket.close", "code": code, "reason": reason})
+
+    def _mark_client_gone(self, code: int, reason: str) -> None:
+        self._application_state = _ApplicationState.DISCONNECTED
+        self._client_state = _ClientState.DISCONNECTED
+        self.close_code = code
+        self.close_reason = reason
 
     async def deny(
         self,
@@ -200,20 +222,22 @@ class WebSocket:
         extensions = self.scope.get("extensions", {})
         if isinstance(extensions, Mapping) and "websocket.http.response" in extensions:
             body = detail.encode("utf-8")
-            raw_headers = [
-                (b"content-type", b"text/plain; charset=utf-8"),
-                (b"content-length", str(len(body)).encode("ascii")),
-                (b"cache-control", b"no-store"),
-                (b"x-content-type-options", b"nosniff"),
-            ]
-            raw_headers.extend(_encode_accept_headers(headers or {}))
+            # A server refuses the whole response if a header such as Content-Type is there twice.
+            response_headers = {
+                b"content-type": b"text/plain; charset=utf-8",
+                b"cache-control": b"no-store",
+                b"x-content-type-options": b"nosniff",
+                **dict(_encode_accept_headers(headers or {})),
+                b"content-length": str(len(body)).encode("ascii"),
+            }
+            response_headers.pop(b"transfer-encoding", None)
             if self.request_id:
-                raw_headers.append((b"x-request-id", self.request_id.encode("ascii")))
+                response_headers[b"x-request-id"] = self.request_id.encode("ascii")
             await self._safe_send(
                 {
                     "type": "websocket.http.response.start",
                     "status": status_code,
-                    "headers": raw_headers,
+                    "headers": list(response_headers.items()),
                 }
             )
             await self._safe_send({"type": "websocket.http.response.body", "body": body})
@@ -222,6 +246,7 @@ class WebSocket:
             self.close_code = 1008
             self.close_reason = "Handshake denied"
         self._application_state = _ApplicationState.DISCONNECTED
+        self._closed_by = asyncio.current_task()
 
     async def iter_text(self) -> AsyncIterator[str]:
         while True:
@@ -249,8 +274,19 @@ class WebSocket:
             # Checked first: the peer already left, so report that rather than a generic "closed" error.
             raise WebSocketDisconnect(self.close_code or 1000, self.close_reason)
         if self._application_state is not _ApplicationState.ACCEPTED:
-            raise RuntimeError(self._not_open_message("receiving"))
-        message = await self._receive()
+            raise self._not_open_error("receiving")
+        receiving = self._receiving = asyncio.timeout(None)
+        try:
+            async with receiving:
+                message = await self._receive()
+        except TimeoutError as exc:
+            if self._client_state is not _ClientState.DISCONNECTED:
+                raise
+            # A send gave up on this client meanwhile, see _safe_send().
+            raise WebSocketDisconnect(self.close_code or 1006, self.close_reason) from exc
+        finally:
+            if self._receiving is receiving:  # A cancelled call can end after the next one has started.
+                self._receiving = None
         message_type = message.get("type")
         if message_type == "websocket.disconnect":
             self._client_state = _ClientState.DISCONNECTED
@@ -261,7 +297,7 @@ class WebSocket:
         if message_type != "websocket.receive":
             raise WebSocketException(f"Unexpected WebSocket event: {message_type!r}")
         if not self._check_message_rate():
-            await self.close(1008, "Message rate exceeded")
+            await self._close_for_client(1008, "Message rate exceeded")
             raise WebSocketDisconnect(1008, "Message rate exceeded")
         return message
 
@@ -278,29 +314,45 @@ class WebSocket:
         return True
 
     async def _send_message(self, message: Message) -> None:
+        if self._client_state is _ClientState.DISCONNECTED:
+            # The peer leaving is routine, for example while another connection broadcasts to it.
+            raise WebSocketDisconnect(self.close_code or 1000, self.close_reason)
         if self._application_state is not _ApplicationState.ACCEPTED:
-            raise RuntimeError(self._not_open_message("sending"))
+            raise self._not_open_error("sending")
         await self._safe_send(message)
 
-    def _not_open_message(self, action: str) -> str:
+    def _not_open_error(self, action: str) -> Exception:
         if self._application_state is _ApplicationState.CONNECTING:
-            return f"Accept the WebSocket before {action} messages."
-        return f"The WebSocket is closed; it can no longer be used for {action} messages."
+            return RuntimeError(f"Accept the WebSocket before {action} messages.")
+        if self._closed_by is not asyncio.current_task():
+            # Only the task that closed it could know. For others, such as a broadcast, it is a client that left.
+            return WebSocketDisconnect(self.close_code or 1000, self.close_reason)
+        return RuntimeError(f"The WebSocket is closed; it can no longer be used for {action} messages.")
 
     async def _safe_send(self, message: Message) -> None:
+        opened = self._application_state is not _ApplicationState.CONNECTING
+        timeout = asyncio.timeout(self._send_timeout)
         try:
-            await self._send(message)
-        except OSError as exc:
-            self._application_state = _ApplicationState.DISCONNECTED
-            self.close_code = 1006
-            self.close_reason = "Connection lost"
-            raise WebSocketDisconnect(1006, "Connection lost") from exc
+            # A client that stops reading would otherwise hold up the sender, such as a broadcast to all clients, for good.
+            async with timeout:
+                await self._send(message)
+        except (OSError, RuntimeError) as exc:
+            if isinstance(exc, RuntimeError) and not opened:
+                raise
+            # After acceptance, a server that refuses a message with RuntimeError has already ended the connection,
+            # for example after its ping timeout, and cannot always report that through receive() yet.
+            if self._client_state is not _ClientState.DISCONNECTED:
+                self._mark_client_gone(1006, "Connection lost")
+                if timeout.expired() and self._receiving is not None:
+                    # The server reports nothing while its own close waits for the client, so end the receiver as well.
+                    self._receiving.reschedule(asyncio.get_running_loop().time())
+            raise WebSocketDisconnect(self.close_code or 1006, self.close_reason) from exc
 
 
-def _decode_headers(raw_headers: list[tuple[bytes, bytes]]) -> dict[str, str]:
-    headers: dict[str, str] = {}
+def _decode_headers(raw_headers: list[tuple[bytes, bytes]]) -> Headers:
+    headers = Headers()
     for key_raw, value_raw in raw_headers:
-        key = key_raw.decode("latin-1").lower()
+        key = key_raw.decode("latin-1")
         value = value_raw.decode("latin-1")
         headers[key] = f"{headers[key]}, {value}" if key in headers else value
     return headers

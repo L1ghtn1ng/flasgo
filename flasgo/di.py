@@ -1,10 +1,13 @@
 import inspect
 from collections.abc import Mapping, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from types import TracebackType
-from typing import Any, cast, override
+from typing import Any, Union, cast, get_args, get_origin, is_protocol, override
 
+from ._callables import provider_key
 from ._request import Request
+from ._threads import RequestThread
+from .exceptions import HTTPException
 from .params import (
     Depends,
     EndpointPlan,
@@ -14,6 +17,7 @@ from .params import (
     binding_wire_name,
     compile_endpoint_plan,
 )
+from .response import returned_status
 from .validation import (
     FormValidationError,
     RequestValidationError,
@@ -49,17 +53,28 @@ class _DependencyStack(AsyncExitStack):
 class DependencyContext:
     """Own request resources and a snapshot of context-local testing overrides."""
 
-    def __init__(self, overrides: Mapping[Provider, Provider] | None = None) -> None:
+    def __init__(self, thread: RequestThread, overrides: Mapping[Provider, Provider] | None = None) -> None:
         """
         Initialize dependency resource stacks, provider overrides, and resolution tracking.
 
         Parameters:
+                thread (RequestThread): Runs the request's synchronous providers, including generator setup and teardown.
                 overrides (Mapping[Provider, Provider] | None): Optional provider replacements used during dependency resolution.
         """
+        self.thread = thread
         self.function_stack = _DependencyStack()
         self.request_stack = _DependencyStack()
         self.overrides = dict(overrides or {})
-        self.resolving: set[tuple[int, str]] = set()
+        self.resolving: set[tuple[object, str]] = set()
+
+    def provider_for(self, marker: Depends) -> Provider:
+        """Return the override for a marker's provider, or the provider itself."""
+        if not self.overrides:
+            return marker.provider
+        try:
+            return self.overrides.get(marker.provider, marker.provider)
+        except TypeError:  # An unhashable provider, such as a plain dataclass instance, cannot be a key.
+            return marker.provider
 
     async def enter(self, result: Any, marker: Depends) -> Any:
         """
@@ -76,7 +91,7 @@ class DependencyContext:
         if inspect.isasyncgen(result):
             return await stack.enter_async_context(asynccontextmanager(lambda: result)())
         if inspect.isgenerator(result):
-            return stack.enter_context(contextmanager(lambda: result)())
+            return await stack.enter_async_context(self.thread.generator_context(result))
         return await result if inspect.isawaitable(result) else result
 
     async def close_request(self, exc: BaseException | None = None) -> None:
@@ -98,7 +113,7 @@ async def resolve_endpoint_arguments(
     Returns:
         dict[str, Any]: Resolved endpoint argument values.
     """
-    cache: dict[tuple[int, str], object] = {}
+    cache: dict[tuple[object, str], object] = {}
     body_cache: dict[str, object] = {}
     budget = ValidationBudget(
         max_depth=_scope_limit(request, "max_validation_depth", 64),
@@ -115,12 +130,45 @@ async def resolve_endpoint_arguments(
     )
 
 
+def _reject_ignored_refusal(value: object, binding: ParameterBinding, *, is_used: bool) -> None:
+    """Fail if a dependency returned an error response that nothing sends, because it is probably a check that refused.
+
+    A provider may still return one on purpose for a parameter that expects it.
+    """
+    status = returned_status(value)
+    if status is None or status < 300:
+        return
+    if is_used and _accepts(binding.annotation, value):
+        return
+    if isinstance(value, HTTPException):
+        raise value
+    provider = cast(Depends, binding.marker).provider
+    name = getattr(provider, "__qualname__", type(provider).__qualname__)
+    raise TypeError(
+        f"The dependency {name!r} returned a response with status {status}, which is not sent. Use abort() or raise HTTPException."
+    )
+
+
+def _accepts(annotation: object, value: object) -> bool:
+    """Return whether a parameter may expect ``value``. In doubt it does."""
+    if get_origin(annotation) is Union:
+        return any(_accepts(item, value) for item in get_args(annotation))
+    if annotation is None:
+        return False
+    if not inspect.isclass(annotation) or annotation is Any or is_protocol(annotation):
+        return True
+    try:
+        return isinstance(value, annotation)
+    except TypeError:  # For example a TypedDict.
+        return False
+
+
 async def _resolve_plan(
     plan: EndpointPlan,
     *,
     request: Request,
     path_params: dict[str, Any],
-    cache: dict[tuple[int, str], object],
+    cache: dict[tuple[object, str], object],
     body_cache: dict[str, object],
     budget: ValidationBudget,
 ) -> dict[str, Any]:
@@ -131,7 +179,7 @@ async def _resolve_plan(
         plan (EndpointPlan): Endpoint dependency and parameter bindings to resolve.
         request (Request): Incoming request providing bound values and dependency context.
         path_params (dict[str, Any]): Values captured from the request path.
-        cache (dict[tuple[int, str], object]): Cache for scoped dependency results.
+        cache (dict[tuple[object, str], object]): Cache for scoped dependency results.
         body_cache (dict[str, object]): Cache for parsed request body and form data.
         budget (ValidationBudget): Limits for collecting validation issues.
 
@@ -149,6 +197,8 @@ async def _resolve_plan(
         try:
             if binding.source == "request":
                 value = request
+            elif binding.source == "fixed":
+                value = binding.default
             elif binding.source == "path":
                 raw = path_params[binding.name]
                 # Untyped ``<name>`` segments arrive as text and need text coercion (``"5"`` -> ``5``), while
@@ -189,8 +239,8 @@ async def _resolve_plan(
                 context = request.scope.get("flasgo.dependencies")
                 if not isinstance(context, DependencyContext):
                     raise RuntimeError("Dependency resolution requires a DependencyContext in request.scope['flasgo.dependencies'].")
-                provider = context.overrides.get(marker.provider, marker.provider)
-                cache_key = (id(marker.provider), marker.scope)
+                provider = context.provider_for(marker)
+                cache_key = (provider_key(marker.provider), marker.scope)
                 if marker.use_cache and cache_key in cache:
                     value = cache[cache_key]
                 else:
@@ -200,7 +250,7 @@ async def _resolve_plan(
                     try:
                         dependency = binding.dependency
                         if provider is not marker.provider:
-                            dependency = compile_endpoint_plan(provider, request.scope.get("route_template", request.path))
+                            dependency = compile_endpoint_plan(provider, request.scope.get("route_template", request.path), is_route=False)
                             _validate_dependency_scopes(dependency, parent_scope=marker.scope)
                         arguments = await _resolve_plan(
                             dependency,
@@ -210,12 +260,13 @@ async def _resolve_plan(
                             body_cache=body_cache,
                             budget=budget,
                         )
-                        result = provider(**arguments)
+                        result = await context.thread.invoke(provider, **arguments)
                         value = await context.enter(result, marker)
                         if marker.use_cache:
                             cache[cache_key] = value
                     finally:
                         context.resolving.remove(cache_key)
+                _reject_ignored_refusal(value, binding, is_used=index >= len(plan.dependencies))
                 # Provider results are trusted application values, injected exactly as returned: running them through
                 # request validation copied shared containers, rejected Callable/Protocol/Sequence annotations and
                 # duck-typed test overrides, and reported provider bugs to the client as 422s.
@@ -305,4 +356,4 @@ async def _resolve_form(
 
 def _scope_limit(request: Request, name: str, default: int) -> int:
     value = request.scope.get(name)
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else default
+    return max(1, int(value)) if isinstance(value, int | float) and not isinstance(value, bool) and value > 0 else default

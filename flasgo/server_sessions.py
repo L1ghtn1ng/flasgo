@@ -3,7 +3,7 @@ import re
 import secrets
 
 from ._session import Session
-from .contracts import project_response
+from .contracts import ResponseValidationError, project_response
 from .exceptions import HTTPException
 from .stores import SessionStore, StoreUnavailable
 from .validation import ValidationBudget
@@ -86,7 +86,10 @@ class ServerSideSessions:
             session._stored = None
             session.modified = False
             return ""
-        data = project_response(dict, session.data, ValidationBudget())
+        try:
+            data = project_response(dict, session.data, ValidationBudget())
+        except ResponseValidationError as exc:
+            raise TypeError("Session data must be JSON data: str, int, finite float, bool, None, lists, and dictionaries.") from exc
         raw = json.dumps({"version": secrets.token_urlsafe(16), "data": data}, separators=(",", ":"), allow_nan=False).encode("utf-8")
         if len(raw) > self.max_bytes:
             raise ValueError("Session exceeds max_bytes.")

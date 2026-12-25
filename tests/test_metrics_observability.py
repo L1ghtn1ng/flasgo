@@ -514,7 +514,7 @@ def test_rate_limit_capacity_is_separate_from_quota() -> None:
     assert app.test_client().get("/").status_code == 200
     assert app.test_client().get("/").status_code == 429
     scope = _scope()
-    scope["client"] = ("127.0.0.2", 50000)
+    scope["client"] = ("unix-peer", 50000)  # Not an address, so it cannot be counted by its network instead.
     asyncio.run(app(scope, _receive(), _send))
     assert _sample(app, "http_rejections_total", route="/", reason="rate_limit") == 1
     assert _sample(app, "http_rejections_total", route="/", reason="capacity") == 1

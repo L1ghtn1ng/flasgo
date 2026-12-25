@@ -1,5 +1,5 @@
 from collections.abc import Callable, Iterator
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, override
 
 # The proxies below share names with the public `flasgo.request` and `flasgo.session` modules. Python binds a submodule
 # onto its package the first time it loads, so load them here, before `flasgo/__init__.py` can bind the proxies; a later
@@ -65,6 +65,22 @@ class _ContextProxy[T]:
     def __setitem__(self, key: Any, value: Any) -> None:
         current = cast(Any, self._current())
         current[key] = value
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        if other is self:
+            return True
+        try:
+            current = self._current()
+            other = other._current() if isinstance(other, _ContextProxy) else other
+        except RuntimeError:
+            return False  # No request is active, for example while ``Depends(current_user)`` is registered.
+        return bool(current == other)
+
+    @override
+    def __hash__(self) -> int:
+        # By identity: tables of dependencies keep the proxy itself, for longer than any object it stands for.
+        return object.__hash__(self)
 
     def __call__(self) -> Any:
         return self._current()

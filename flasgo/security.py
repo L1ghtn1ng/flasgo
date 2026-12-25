@@ -1,18 +1,26 @@
+import asyncio
 import ipaddress
+import math
 import re
 import secrets
 import time
 from annotationlib import Format
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from collections.abc import AsyncGenerator
+from concurrent.futures import Future
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from functools import cache
-from typing import get_type_hints
+from typing import Literal, get_type_hints
 from urllib.parse import urlsplit
 
+from ._clients import client_key, wider_client_key
 from ._request import Request
 from ._session import hmac_digest
+from ._threads import wait_for_future
 from .response import Response
 
 _CSRF_TOKEN_VERSION = "v1"  # noqa: S105 - a token format version, not a secret
@@ -92,8 +100,18 @@ def _validate_cookie_path(path: str) -> None:
         raise ValueError("Invalid cookie path: must be Latin-1 encodable.") from exc
 
 
+class _GeneratedSecretKey(str):
+    """A key that only this process knows, so that sessions end when it stops and do not work in its siblings."""
+
+    __slots__ = ()
+
+
 def default_secret_key() -> str:
-    return secrets.token_urlsafe(48)
+    return _GeneratedSecretKey(secrets.token_urlsafe(48))
+
+
+def is_generated_secret_key(key: str) -> bool:
+    return isinstance(key, _GeneratedSecretKey)
 
 
 @cache
@@ -284,10 +302,19 @@ def ensure_csrf_cookie(
 
 def csrf_is_valid(request: Request, config: SecurityConfig) -> bool:
     """Validate unsafe requests against origin policy and one matching cookie/header token pair."""
+    return csrf_failure(request, config) is None
+
+
+def csrf_failure(request: Request, config: SecurityConfig) -> Literal["origin", "token"] | None:
+    """Return which check an unsafe request fails. An origin fails, for example, if a proxy hides that a request used HTTPS."""
     if request.method in config.csrf_safe_methods:
-        return True
+        return None
     if config.csrf_check_origin and not _csrf_origin_is_valid(request, config):
-        return False
+        return "origin"
+    return None if _csrf_tokens_match(request, config) else "token"
+
+
+def _csrf_tokens_match(request: Request, config: SecurityConfig) -> bool:
     cookie_token = _single_request_cookie(request, config.csrf_cookie_name)
     header_values = request.header_values(config.csrf_header_name)
     header_token = header_values[0] if len(header_values) == 1 else None
@@ -440,58 +467,184 @@ def canonical_origin(value: str) -> tuple[str, str, int] | None:
     return scheme, parsed.hostname.lower(), port or (443 if scheme == "https" else 80)
 
 
+# Attempts that the current code was started from. They count as nested only until they finish.
+_attempting: ContextVar[frozenset[object]] = ContextVar("flasgo_auth_attempts", default=frozenset())
+
+
+@dataclass(slots=True)
+class _Place:
+    """Where a client is counted while it has attempts, so that a table filling up meanwhile does not split them."""
+
+    table: OrderedDict[str, tuple[float, int]]
+    key: str
+    attempts: int = 0
+
+
 class SecurityFailureThrottle:
     """Count security failures per client in fixed windows and report when a client should be throttled.
 
-    Tracking is bounded to ``max_clients`` identities. When full, a new client is throttled rather than evicting a
-    live entry, so an attacker cannot flush other clients' failure history. Limits are read from ``config`` on each
-    call so later configuration changes apply.
+    An IPv6 client is counted by its /64 network. Tracking is bounded to ``max_clients`` identities, and a live entry is
+    never evicted, so an attacker cannot flush other clients' failure history. When the table is full, new clients are
+    counted by their wider network (/24 or /48) in a second table of the same size, so one network that fills the first
+    table does not lock everyone else out. When that is full too, new clients are throttled. Limits are read from
+    ``config`` on each call so later configuration changes apply. ``share`` divides the limit, for clients that several
+    throttles count.
+
+    A ``scope`` counts one client's failures separately, for example by route. It must start with a space, which no client
+    contains.
     """
 
-    def __init__(self, config: SecurityConfig, *, max_clients: int = 10_000) -> None:
+    def __init__(self, config: SecurityConfig, *, max_clients: int = 10_000, share: int = 1) -> None:
         self._config = config
+        self._share = share
         self._max_clients = max_clients
         self._clients: OrderedDict[str, tuple[float, int]] = OrderedDict()
+        self._networks: OrderedDict[str, tuple[float, int]] = OrderedDict()
+        # Start times of unfinished attempts, by the same key that counts failures.
+        self._attempts: dict[str, dict[object, float]] = {}
+        self._waiting: dict[str, deque[Future[None]]] = {}
+        self._places: dict[str, _Place] = {}
 
-    def register(self, client: str | None) -> bool:
+    @asynccontextmanager
+    async def attempt(self, client: str | None, scope: str = "") -> AsyncGenerator[None]:
+        """Hold back an attempt while the client's unfinished ones could still use up its remaining failures.
+
+        Without this, a client could start any number of attempts in parallel before the first failure is recorded.
+        Check ``is_limited`` after entering.
+        """
+        if client is None or self._limit <= 0:
+            yield
+            return
+        client = client_key(client)
+        place = self._places.get(client + scope)
+        if place is None:
+            table, key = self._locate(client, scope)
+            if table is None:
+                yield  # No room to count failures, so the caller rejects it.
+                return
+            place = self._places[client + scope] = _Place(table, key)
+        place.attempts += 1
+        try:
+            await self._wait_for_room(place.key)
+            attempts = self._attempts.setdefault(place.key, {})
+            attempt = object()
+            attempts[attempt] = time.monotonic()
+            self._wake(place.key)
+            token = _attempting.set(_attempting.get() | {attempt})
+            try:
+                yield
+            finally:
+                _attempting.reset(token)
+                del attempts[attempt]
+                if not attempts and self._attempts.get(place.key) is attempts:
+                    del self._attempts[place.key]
+                self._wake(place.key)
+        finally:
+            place.attempts -= 1
+            if not place.attempts:
+                del self._places[client + scope]
+
+    async def _wait_for_room(self, key: str) -> None:
+        # A backend that calls another protected route of the app in-process must not wait for itself.
+        while not self._has_room(key) and _attempting.get().isdisjoint(self._attempts.get(key, ())):
+            waiter: Future[None] = Future()
+            self._waiting.setdefault(key, deque()).append(waiter)
+            try:
+                async with asyncio.timeout(self._seconds_until_room(key)):
+                    await wait_for_future(waiter, cancellable=True)
+            except TimeoutError:
+                continue
+            except asyncio.CancelledError:
+                if not waiter.cancelled():
+                    self._wake(key)
+                raise
+
+    @property
+    def _limit(self) -> float:
+        limit = self._config.security_failure_rate_limit / self._share
+        return math.ceil(limit) if math.isfinite(limit) else limit
+
+    def _failures(self, key: str) -> tuple[float, int]:
+        """Return when the key's current window started and its failures since then."""
+        start, count = self._clients.get(key) or self._networks.get(key) or (0.0, 0)
+        return (start, count) if time.monotonic() - start < self._config.security_failure_window_seconds else (0.0, 0)
+
+    def _has_room(self, key: str) -> bool:
+        limit = self._limit
+        failures = self._failures(key)[1]
+        # An attempt that outlives the window, such as a hung backend call, no longer counts against it.
+        cutoff = time.monotonic() - self._config.security_failure_window_seconds
+        unfinished = sum(started > cutoff for started in self._attempts.get(key, {}).values())
+        # A client over the limit may start too: the caller rejects it without running an attempt.
+        return failures >= limit or failures + unfinished < limit
+
+    def _seconds_until_room(self, key: str) -> float:
+        """Return when the client's window or its oldest counted attempt runs out, whichever is first."""
+        now = time.monotonic()
+        window = self._config.security_failure_window_seconds
+        starts = [started for started in self._attempts.get(key, {}).values() if started > now - window]
+        start, count = self._failures(key)
+        if count:
+            starts.append(start)
+        return max(0.001, min(starts, default=now) + window - now)
+
+    def _wake(self, key: str) -> None:
+        """Resume the longest-waiting attempt if one may start. It resumes the next in turn."""
+        waiting = self._waiting.get(key)
+        while waiting and self._has_room(key):
+            waiter = waiting.popleft()
+            if waiter.set_running_or_notify_cancel():
+                waiter.set_result(None)
+                break
+        if not waiting:
+            self._waiting.pop(key, None)
+
+    def register(self, client: str | None, scope: str = "") -> bool:
         """Record one failure for ``client`` and return whether it is now throttled."""
-        limit = self._config.security_failure_rate_limit
+        limit = self._limit
         if limit <= 0 or client is None:
             # Without a peer identity there is no per-client bucket; throttling a shared "unknown" bucket would let
             # one client lock out all the others.
             return False
-        window = self._config.security_failure_window_seconds
-        now = time.monotonic()
-        self._prune(now, window)
-        start, count = self._clients.get(client, (now, 0))
-        if now - start >= window:
-            self._clients.pop(client, None)
-            start, count = now, 0
-        if client not in self._clients and len(self._clients) >= self._max_clients:
+        table, key = self._locate(client_key(client), scope)
+        if table is None:
             return True
+        start, count = table.get(key, (time.monotonic(), 0))
         count += 1
-        self._clients[client] = (start, count)
+        table[key] = (start, count)
         return count > limit
 
-    def is_limited(self, client: str | None) -> bool:
+    def is_limited(self, client: str | None, scope: str = "") -> bool:
         """Return whether ``client`` is already throttled, without recording a failure."""
-        limit = self._config.security_failure_rate_limit
+        limit = self._limit
         if limit <= 0 or client is None:
             return False
-        state = self._clients.get(client)
-        if state is None:
-            return False
-        start, count = state
-        if time.monotonic() - start >= self._config.security_failure_window_seconds:
-            self._clients.pop(client, None)
-            return False
+        table, key = self._locate(client_key(client), scope)
+        if table is None:
+            return True
+        _start, count = table.get(key, (0, 0))
         return count >= limit
 
-    def _prune(self, now: float, window: float) -> None:
-        """Remove expired client buckets in amortized insertion order."""
-        cutoff = now - window
-        while self._clients:
-            client, (started, _count) = next(iter(self._clients.items()))
-            if started >= cutoff:
+    def _locate(self, client: str, scope: str = "") -> tuple[OrderedDict[str, tuple[float, int]] | None, str]:
+        """Return the table and key that count ``client``, or no table when there is no room to track it."""
+        self._prune(self._clients)
+        self._prune(self._networks)
+        key = client + scope
+        if (place := self._places.get(key)) is not None:
+            return place.table, place.key
+        if key in self._clients or len(self._clients) < self._max_clients:
+            return self._clients, key
+        network = wider_client_key(client)
+        if network is not None and (network in self._networks or len(self._networks) < self._max_clients):
+            return self._networks, network  # Without the scope, so that a network cannot take more than one place.
+        return None, key
+
+    def _prune(self, table: OrderedDict[str, tuple[float, int]]) -> None:
+        """Remove expired entries in amortized insertion order."""
+        now = time.monotonic()
+        window = self._config.security_failure_window_seconds
+        while table:
+            key, (started, _count) = next(iter(table.items()))
+            if now - started < window:
                 break
-            self._clients.pop(client)
+            table.pop(key)

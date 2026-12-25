@@ -73,6 +73,9 @@ class RouteDecorators:
                 Callable[[Endpoint], Endpoint]: A decorator that registers an endpoint and returns it unchanged
         """
 
+        if not isinstance(path, str):
+            raise TypeError("A route needs a path. Write, for example, @app.get('/path') with parentheses.")
+
         def decorator(func: Endpoint) -> Endpoint:
             self.add_route(
                 path,

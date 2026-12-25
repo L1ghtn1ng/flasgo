@@ -1,10 +1,12 @@
 import inspect
-from collections.abc import Mapping
+import math
+from collections.abc import Iterable, Mapping
 from dataclasses import MISSING, dataclass, fields, is_dataclass
 from dataclasses import field as dataclass_field
 from datetime import date, datetime
 from enum import Enum
-from typing import Annotated, Any, Literal, Union, get_args, get_origin
+from itertools import chain
+from typing import Annotated, Any, Literal, Union, cast, get_args, get_origin
 from uuid import UUID
 
 from ._request import Request
@@ -20,6 +22,13 @@ from .validation import (
 )
 
 RESPONSE_WORK_MULTIPLIER = 100
+RESPONSE_DEPTH_MULTIPLIER = 4
+
+
+# What ``json.loads`` returns. Subclasses are not plain: they may be enum members, or dataclasses with private fields.
+_PLAIN_TYPES = frozenset({str, int, bool, float, type(None), dict, list})
+_STRING_KEYS = frozenset({str})
+_EXACT_SCALARS = frozenset({str, int, bool})
 
 
 @dataclass(slots=True, frozen=True)
@@ -79,7 +88,8 @@ def validate_response_model(model: object, *, _seen: set[type[Any]] | None = Non
             if not field.name.startswith("_"):
                 validate_response_model(hints.get(field.name, field.type), _seen=seen)
         return
-    if model in {
+    # Union members may carry unhashable Annotated metadata, so compare instead of hashing.
+    if model in (
         Any,
         object,
         str,
@@ -96,7 +106,7 @@ def validate_response_model(model: object, *, _seen: set[type[Any]] | None = Non
         date,
         datetime,
         UUID,
-    }:
+    ):
         return
     if isinstance(model, type) and issubclass(model, Enum):
         for member in model:
@@ -118,24 +128,28 @@ def validate_response_model(model: object, *, _seen: set[type[Any]] | None = Non
     raise TypeError("Unsupported response model; use JSON types or a dataclass.")
 
 
-def response_budget(request: Request) -> ValidationBudget:
+def response_budget(request: Request | None) -> ValidationBudget:
     """
     Create the validation budget for projecting a handler's response.
 
-    The configured depth and issue limits apply as they are. ``MAX_VALIDATION_WORK`` is sized for request input, so a
-    response gets ``RESPONSE_WORK_MULTIPLIER`` times as much: enough for responses with hundreds of thousands of
-    values, while still bounding the work a response shaped by request data can cause.
+    ``MAX_VALIDATION_WORK`` is sized for request input, so a response gets ``RESPONSE_WORK_MULTIPLIER`` times as much:
+    enough for responses with hundreds of thousands of values, while still bounding the work a response shaped by request
+    data can cause. It may also be ``RESPONSE_DEPTH_MULTIPLIER`` times as deep. Otherwise one client could send a value
+    that is accepted, but then fails every response that contains it.
 
     Parameters:
-        request (Request): The request providing validation depth and issue limits.
+        request (Request | None): The request providing the validation limits, or ``None`` for the default ones.
 
     Returns:
         ValidationBudget: The configured validation budget.
     """
+    default = ValidationBudget()
+    scope = request.scope if request is not None else {}
     return ValidationBudget(
-        max_depth=request.scope["max_validation_depth"],
-        max_work=request.scope["max_validation_work"] * RESPONSE_WORK_MULTIPLIER,
-        max_issues=request.scope["max_validation_issues"],
+        # Untyped input may be nested as deeply as MAX_JSON_NESTING, whatever the limit for typed input is.
+        max_depth=max(int(scope.get("max_validation_depth", 0)), default.max_depth) * RESPONSE_DEPTH_MULTIPLIER,
+        max_work=int(scope.get("max_validation_work", default.max_work)) * RESPONSE_WORK_MULTIPLIER,
+        max_issues=int(scope.get("max_validation_issues", default.max_issues)),
     )
 
 
@@ -148,7 +162,7 @@ def project_response(model: object, value: object, budget: ValidationBudget) -> 
         budget (ValidationBudget): Limits applied during validation.
 
     Returns:
-        Any: The validated and converted response value.
+        Any: The validated and converted response value. It may share lists and dictionaries with ``value``.
 
     Raises:
         ResponseValidationError: If the value does not satisfy the model or validation fails.
@@ -235,6 +249,43 @@ def _project(model: object, value: object, budget: ValidationBudget, depth: int,
     return result
 
 
+def _accepts_data(model: object, value: dict[Any, Any] | list[Any]) -> bool:
+    """Return whether a model allows anything in a dictionary or list of this kind."""
+    if model is Any or model is object or model is type(value) or model is inspect.Signature.empty:
+        return True
+    args = get_args(model)
+    kinds = (dict, Mapping) if type(value) is dict else (list,)
+    return bool(args) and get_origin(model) in kinds and (args[-1] is Any or args[-1] is object)
+
+
+def _is_plain_data(value: dict[Any, Any] | list[Any], budget: ValidationBudget, depth: int, memo: _Memo) -> bool:
+    """Return whether a value is what ``json.loads`` could have returned, so that it needs no conversion.
+
+    A client may have chosen how much there is, and streams check it again for every subscriber. So this goes level by level
+    instead of value by value. Its size counts toward the response budget, with every reuse of a shared object, since
+    writing the response takes that long.
+    """
+    dicts, lists = ([value], []) if type(value) is dict else ([], [value])
+    size = height = 0
+    while dicts or lists:
+        # Count a level before building it: one object that a response reuses can make it far larger than the request was.
+        added = sum(map(len, dicts)) + sum(map(len, lists))
+        size += added
+        height += bool(added)
+        if size > budget.max_work or depth + height > budget.max_depth:
+            break
+        if not _STRING_KEYS.issuperset(map(type, chain.from_iterable(dicts))):
+            return False
+        items = [*chain.from_iterable(lists), *chain.from_iterable(map(dict.values, dicts))]
+        types = set(map(type, items))
+        if not types <= _PLAIN_TYPES or (float in types and not all(math.isfinite(item) for item in items if type(item) is float)):
+            return False
+        dicts = [item for item in items if type(item) is dict] if dict in types else []
+        lists = [item for item in items if type(item) is list] if list in types else []
+    _count_output(memo, budget, size=size, depth=depth, height=height)
+    return True
+
+
 def _restore(memo: _Memo, size: int, deepest: int) -> None:
     """Drop the output counted by a projection attempt that failed (a union member that did not match)."""
     memo.size = size
@@ -249,6 +300,26 @@ def _count_output(memo: _Memo, budget: ValidationBudget, *, size: int, depth: in
     memo.deepest = max(memo.deepest, depth + height)
     if memo.size > budget.max_work:
         raise _problem(("response",), "validation_limit", "Response projection exceeded the configured work limit.")
+
+
+def _all_exactly(model: object, values: Iterable[object]) -> bool:
+    """Return whether a model is a simple type that every value has, so that none needs validation of its own."""
+    return isinstance(model, type) and model in _EXACT_SCALARS and {model}.issuperset(map(type, values))
+
+
+def _model_of(value: object) -> object:
+    """Return the model that a value without a declared one is projected with."""
+    if is_dataclass(value) and not isinstance(value, type):
+        return type(value)
+    if isinstance(value, Mapping):
+        return dict
+    if isinstance(value, list | tuple | set | frozenset):
+        return list
+    if isinstance(value, Enum):
+        return Enum
+    if value is None or isinstance(value, str | bool | int | float):
+        return type(value)
+    raise ResponseValidationError
 
 
 def _project_value(model: object, value: object, budget: ValidationBudget, depth: int, memo: _Memo) -> Any:
@@ -270,6 +341,12 @@ def _project_value(model: object, value: object, budget: ValidationBudget, depth
     budget.consume(location=("response",), depth=depth)
     if get_origin(model) is Annotated:
         model = get_args(model)[0]
+    if type(value) in (dict, list):
+        data = cast(dict[Any, Any] | list[Any], value)
+        if _accepts_data(model, data) and _is_plain_data(data, budget, depth, memo):
+            return data
+    if model is Any or model is object or model is inspect.Signature.empty:
+        model = _model_of(value)
     if is_dataclass(model) and isinstance(model, type):
         if not isinstance(value, Mapping) and not (is_dataclass(value) and not isinstance(value, type)):
             raise ResponseValidationError
@@ -318,29 +395,23 @@ def _project_value(model: object, value: object, budget: ValidationBudget, depth
                 raise ResponseValidationError
             return [_project(item_type, item, budget, depth + 1, memo) for item_type, item in zip(args, value, strict=True)]
         member = args[0] if args else Any
+        if _all_exactly(member, value):
+            _count_output(memo, budget, size=len(value), depth=depth, height=1 if value else 0)
+            return list(value)
         return [_project(member, item, budget, depth + 1, memo) for item in value]
     if origin in {dict, Mapping} or model is dict:
         if not isinstance(value, Mapping):
             raise ResponseValidationError
-        key_type, item_type = args or (str, Any)
+        item_type = args[1] if args else Any
+        if type(value) is dict and _STRING_KEYS.issuperset(map(type, value)) and _all_exactly(item_type, value.values()):
+            _count_output(memo, budget, size=len(value), depth=depth, height=1 if value else 0)
+            return value.copy()
         result = {}
         for key, item in value.items():
             if not isinstance(key, str):
                 raise ResponseValidationError
-            validate_value(key_type, key, location=("response",), budget=budget)
             result[key] = _project(item_type, item, budget, depth + 1, memo)
         return result
-    if model in {Any, object, inspect.Signature.empty}:
-        if is_dataclass(value) and not isinstance(value, type):
-            return _project(type(value), value, budget, depth + 1, memo)
-        if isinstance(value, Mapping):
-            return _project(dict[str, Any], value, budget, depth + 1, memo)
-        if isinstance(value, list | tuple | set | frozenset):
-            return _project(list[Any], value, budget, depth + 1, memo)
-        if isinstance(value, Enum):
-            return _project(Any, value.value, budget, depth + 1, memo)
-        if value is None or isinstance(value, str | bool | int | float):
-            model = type(value)
-        else:
-            raise ResponseValidationError
+    if model is Enum:
+        return _project(Any, cast(Enum, value).value, budget, depth + 1, memo)
     return to_jsonable(validate_value(model, value, location=("response",), budget=budget))

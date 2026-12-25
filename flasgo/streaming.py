@@ -4,20 +4,25 @@ import logging
 import math
 import threading
 from collections import deque
-from collections.abc import AsyncIterable, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Iterator, Mapping
+from concurrent.futures import Future
+from contextlib import suppress
 from contextvars import Context, copy_context
 from dataclasses import dataclass
-from typing import Any, override
+from functools import partial
+from typing import Any, cast, override
 
-from .contracts import project_response, validate_response_model
+from ._request import Request
+from ._threads import wait_for_future
+from .contracts import project_response, response_budget, validate_response_model
 from .response import Response, status_allows_body
 from .types import Receive, Send
-from .validation import ValidationBudget
 
 _MAX_ACTIVE_CLEANUPS = 128
 _MAX_PENDING_CLEANUPS = 128
-_active_cleanups = 0
-_active_cleanups_lock = threading.Lock()
+_cleanup_lock = threading.Lock()  # Guards the three collections below, which all event loops share.
+_active_cleanups: set[_CleanupSlot] = set()
+_cleanup_waiters: deque[Future[None]] = deque()
 _pending_cleanups: deque[tuple[asyncio.AbstractEventLoop, StreamingResponse, Context]] = deque()
 
 
@@ -84,8 +89,11 @@ class StreamingResponse(Response):
         self.max_duration = max_duration
         self.cleanup_timeout = cleanup_timeout
         self.receive: Receive | None = None
+        self._request: Request | None = None
         self._used = False
         self._closed = False
+        self._cleanup_deadline: float | None = None
+        self._waits_for_cleanup = False
         self._source: AsyncIterator[Any] | None = None
         self._final_message_started = False
         self._disconnected_before_final = False
@@ -107,15 +115,55 @@ class StreamingResponse(Response):
         Accepted cleanup runs once, immediately or from a bounded pending queue.
         Queue overflow raises explicitly and leaves the response retryable.
         """
+        if self._waits_for_cleanup:
+            await self._close_when_admitted()
+        else:
+            await self._close_now()
+
+    async def _close_now(self) -> None:
         if self._closed:
             return
+        try:
+            slot = _admit_cleanup(self)
+        except _CleanupCapacityError:
+            self._metrics_outcome = "cleanup_capacity"
+            raise
+        await self._run_cleanup(slot)
 
-        if not _admit_cleanup(self):
+    async def _run_cleanup(self, slot: _CleanupSlot | None) -> None:
+        """Clean up in an admitted slot. Without one, the cleanup is queued and runs later."""
+        if slot is None:
             self._closed = True
             self._metrics_outcome = "cleanup_timeout"
             return
-        cleanup = self._start_cleanup()
-        await self._await_cleanup(cleanup)
+        await self._await_cleanup(self._start_cleanup(slot))
+
+    async def _aclose_after_response(self) -> None:
+        """Call :meth:`aclose`, which a subclass may extend, but let it wait for capacity instead of failing at once."""
+        self._waits_for_cleanup = True
+        await self.aclose()
+
+    async def _close_when_admitted(self) -> None:
+        """Close, waiting up to ``cleanup_timeout`` for capacity.
+
+        Many streams often end together, for example when a broadcast stops. Their cleanup is usually immediate.
+        """
+        if self._cleanup_deadline is None:
+            self._cleanup_deadline = asyncio.get_running_loop().time() + self.cleanup_timeout
+        while not self._closed:
+            waiter: Future[None] = Future()
+            try:
+                slot = _admit_cleanup(self, waiter=waiter)
+            except _CleanupCapacityError:
+                try:
+                    async with asyncio.timeout_at(self._cleanup_deadline):
+                        await wait_for_future(waiter, cancellable=True)
+                except TimeoutError:
+                    await self._close_now()
+                finally:
+                    _forget_cleanup_waiter(waiter)
+            else:
+                await self._run_cleanup(slot)
 
     async def _close_iterators(self) -> None:
         """Finalize both owned iterators even if the first closer fails."""
@@ -128,7 +176,7 @@ class StreamingResponse(Response):
             if source_close is not None:
                 await source_close()
 
-    def _start_cleanup(self, *, deferred: bool = False) -> asyncio.Task[None]:
+    def _start_cleanup(self, slot: _CleanupSlot, *, deferred: bool = False) -> asyncio.Task[None]:
         """Start admitted cleanup on its owning loop with a cancellation deadline."""
         coroutine = self._close_iterators()
         try:
@@ -136,7 +184,7 @@ class StreamingResponse(Response):
         except BaseException:
             coroutine.close()
             self._closed = False
-            _release_cleanup_slot()
+            _release_cleanup_slot(slot)
             raise
         self._closed = True
 
@@ -152,7 +200,7 @@ class StreamingResponse(Response):
             """Cancel the deadline timer and transfer the completed cleanup slot."""
             if timer is not None:
                 timer.cancel()
-            _cleanup_slot_done(task)
+            _cleanup_slot_done(task, slot)
 
         cleanup.add_done_callback(done)
         return cleanup
@@ -234,7 +282,7 @@ class StreamingResponse(Response):
             self._final_message_started = True
             await self._send_message(send, {"type": "http.response.body", "body": b"", "more_body": False})
         finally:
-            await self.aclose()
+            await self._aclose_after_response()
 
     async def _disconnect(self) -> None:
         """Wait for the client to disconnect.
@@ -306,44 +354,84 @@ def _consume_detached_cleanup_task(task: asyncio.Future[Any]) -> None:
         task.exception()
 
 
-def _admit_cleanup(response: StreamingResponse) -> bool:
-    """Reserve active capacity or enqueue cleanup; reject overflow explicitly."""
-    global _active_cleanups  # noqa: PLW0603 - intentionally process-wide, guarded by _active_cleanups_lock
-    with _active_cleanups_lock:
-        if _active_cleanups >= _MAX_ACTIVE_CLEANUPS:
-            if len(_pending_cleanups) >= _MAX_PENDING_CLEANUPS:
-                response._metrics_outcome = "cleanup_capacity"
-                raise RuntimeError("Streaming cleanup capacity exhausted; retry aclose() after capacity is available.")
-            _pending_cleanups.append((asyncio.get_running_loop(), response, copy_context()))
-            return False
-        _active_cleanups += 1
-        return True
+class _CleanupCapacityError(RuntimeError):
+    pass
 
 
-def _release_cleanup_slot() -> None:
-    """Transfer released capacity to queued cleanup on its owning event loop."""
-    global _active_cleanups  # noqa: PLW0603 - intentionally process-wide, guarded by _active_cleanups_lock
-    with _active_cleanups_lock:
-        _active_cleanups -= 1
-        pending = _pending_cleanups.popleft() if _pending_cleanups else None
-        if pending is not None:
-            _active_cleanups += 1
-    if pending is not None:
-        loop, response, context = pending
+@dataclass(slots=True, eq=False)
+class _CleanupSlot:
+    """Capacity for one running cleanup."""
+
+    loop: asyncio.AbstractEventLoop
+
+
+def _admit_cleanup(response: StreamingResponse, *, waiter: Future[None] | None = None) -> _CleanupSlot | None:
+    """Return a slot for cleanup, or ``None`` if it was queued. With neither possible, record ``waiter`` and raise."""
+    loop = asyncio.get_running_loop()
+    with _cleanup_lock:
+        if len(_active_cleanups) >= _MAX_ACTIVE_CLEANUPS:
+            # An event loop that was closed too early never finishes its cleanups.
+            for slot in [item for item in _active_cleanups if item.loop.is_closed()]:
+                _active_cleanups.remove(slot)
+        if len(_active_cleanups) < _MAX_ACTIVE_CLEANUPS:
+            slot = _CleanupSlot(loop)
+            _active_cleanups.add(slot)
+            return slot
+        if len(_pending_cleanups) < _MAX_PENDING_CLEANUPS:
+            _pending_cleanups.append((loop, response, copy_context()))
+            return None
+        if waiter is not None:
+            _cleanup_waiters.append(waiter)
+    raise _CleanupCapacityError("Streaming cleanup capacity exhausted; retry aclose() after capacity is available.")
+
+
+def _forget_cleanup_waiter(waiter: Future[None]) -> None:
+    """Remove a waiter. If it was already woken, wake the next one, because this one may not use the capacity."""
+    with _cleanup_lock, suppress(ValueError):
+        _cleanup_waiters.remove(waiter)
+        return
+    _use_cleanup_capacity()
+
+
+def _release_cleanup_slot(slot: _CleanupSlot) -> None:
+    with _cleanup_lock:
+        _active_cleanups.discard(slot)
+    _use_cleanup_capacity()
+
+
+def _use_cleanup_capacity() -> None:
+    """Start queued cleanups on their own event loops while there is capacity, then wake one waiting response."""
+    while True:
+        waiter: Future[None] | None = None
+        with _cleanup_lock:
+            free = len(_active_cleanups) < _MAX_ACTIVE_CLEANUPS
+            if not free or not _pending_cleanups:
+                if free or len(_pending_cleanups) < _MAX_PENDING_CLEANUPS:
+                    while _cleanup_waiters and waiter is None:
+                        waiter = _cleanup_waiters.popleft()
+                        if not waiter.set_running_or_notify_cancel():
+                            waiter = None
+                break
+            loop, response, context = _pending_cleanups.popleft()
+            slot = _CleanupSlot(loop)
+            _active_cleanups.add(slot)
         try:
-            loop.call_soon_threadsafe(lambda: response._start_cleanup(deferred=True), context=context)
+            loop.call_soon_threadsafe(partial(response._start_cleanup, slot, deferred=True), context=context)
         except RuntimeError:
             response._closed = False
             logging.getLogger(__name__).error("Pending streaming cleanup cannot run: its event loop is closed.")
-            _release_cleanup_slot()
+            with _cleanup_lock:
+                _active_cleanups.discard(slot)
+    if waiter is not None:
+        waiter.set_result(None)
 
 
-def _cleanup_slot_done(task: asyncio.Future[Any]) -> None:
+def _cleanup_slot_done(task: asyncio.Future[Any], slot: _CleanupSlot) -> None:
     """Observe detached failures and automatically drain pending cleanup."""
     try:
         _consume_detached_cleanup_task(task)
     finally:
-        _release_cleanup_slot()
+        _release_cleanup_slot(slot)
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,19 +458,112 @@ class ServerSentEvent:
             raise ValueError("SSE retry must be an integer between 0 and 2147483647.")
 
 
-def _json_payload(value: object, model: object) -> str:
+def _json_payload(value: object, model: object, request: Request | None) -> str:
     """
     Serialize a value as compact JSON after applying the specified response model.
 
     Parameters:
         value (object): The value to project and serialize.
         model (object): The response model used to project the value.
+        request (Request | None): The request whose limits apply.
 
     Returns:
         str: The projected value serialized as UTF-8-compatible JSON.
     """
-    payload = project_response(model, value, ValidationBudget())
+    payload = project_response(model, value, response_budget(request))
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _chunks(text: str, size: int) -> Iterator[bytes]:
+    """Split encoded text into chunks of at most ``size`` bytes. Readers of a stream do not see where chunks end."""
+    payload = text.encode("utf-8", "replace")
+    return (payload[start : start + size] for start in range(0, len(payload), size))
+
+
+class _SourceDriver:
+    """Step an async iterator from one task, so that waiting for its next item can time out without cancelling it.
+
+    A task per step would break anything in the source that spans a ``yield``: ``asyncio.timeout``, task groups, and context
+    variables. The source runs only while an item is wanted.
+    """
+
+    def __init__(self, source: AsyncIterator[Any]) -> None:
+        self._source = source
+        self._wanted = asyncio.Event()
+        self._item: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._task: asyncio.Task[None] | None = None
+        self._closing = False
+        self._ended = False
+
+    def next(self) -> asyncio.Future[Any]:
+        """Return a future for the next item, or for the exception that ended the source."""
+        if self._task is None:
+            self._task = asyncio.create_task(self._run())
+        elif self._item.done() and not self._ended:
+            self._item = asyncio.get_running_loop().create_future()
+        self._wanted.set()
+        return self._item
+
+    async def aclose(self) -> None:
+        """Stop the source and wait for its cleanup."""
+        self._closing = True
+        if self._task is None:
+            await _close_source(self._source)
+            return
+        self._task.cancel()
+        try:
+            await self._task
+        except asyncio.CancelledError:
+            if not self._task.cancelled():
+                raise
+        finally:
+            if self._item.done() and not self._item.cancelled():
+                self._item.exception()
+
+    async def _run(self) -> None:
+        try:
+            await self._forward_items()
+        except BaseException as exc:
+            if self._closing:
+                if not isinstance(exc, asyncio.CancelledError):
+                    raise
+            else:
+                if self._item.done():
+                    self._item = asyncio.get_running_loop().create_future()
+                self._ended = True
+                if isinstance(exc, asyncio.CancelledError):
+                    # Passing this on would look as if the request itself had been cancelled.
+                    failure = RuntimeError("The event source was cancelled from within.")
+                    failure.__cause__ = exc
+                    exc = failure
+                self._item.set_exception(exc)
+        finally:
+            await _close_source(self._source)
+
+    async def _forward_items(self) -> None:
+        while True:
+            cancelled: asyncio.CancelledError | None = None
+            while not self._wanted.is_set():
+                try:
+                    await self._wanted.wait()
+                except asyncio.CancelledError as exc:
+                    if self._closing or not hasattr(self._source, "athrow"):
+                        raise
+                    # A timeout or task group inside the source cancelled this task while the source was suspended at a
+                    # ``yield``. Deliver that where it belongs once the source runs again.
+                    cancelled = exc
+            step = anext(self._source) if cancelled is None else cast(AsyncGenerator[Any], self._source).athrow(cancelled)
+            item = await step
+            if self._closing:
+                return  # The source caught the cancellation and went on. Nobody waits for the item.
+            self._wanted.clear()
+            self._item.set_result(item)
+
+
+async def _close_source(source: object) -> None:
+    close = getattr(source, "aclose", None)
+    if close is not None:
+        await close()
 
 
 class EventSourceResponse(StreamingResponse):
@@ -413,7 +594,7 @@ class EventSourceResponse(StreamingResponse):
             idle_timeout (float): Maximum time allowed while waiting for streamed data.
             max_duration (float): Maximum response lifetime in seconds.
             cleanup_timeout (float): Maximum time to await producer cleanup.
-            max_chunk_bytes (int): Maximum size of each streamed chunk in bytes.
+            max_chunk_bytes (int): Maximum size of each streamed chunk in bytes. Longer items are sent in several chunks.
         """
         _positive_timeout(heartbeat, "heartbeat")
         if heartbeat >= idle_timeout:
@@ -425,10 +606,13 @@ class EventSourceResponse(StreamingResponse):
         async def encoded() -> AsyncIterator[bytes]:
             """Encode source events as UTF-8 server-sent event frames, yielding heartbeat comments while awaiting events."""
             pending: asyncio.Future[ServerSentEvent] | None = None
+            # The driver also closes the source, in the task that ran it.
+            self._source = None
+            driver = _SourceDriver(source)
             try:
                 while True:
                     if pending is None:
-                        pending = asyncio.ensure_future(anext(source))
+                        pending = driver.next()
                     done, _ = await asyncio.wait({pending}, timeout=heartbeat)
                     if not done:
                         yield b": ping\n\n"
@@ -445,12 +629,11 @@ class EventSourceResponse(StreamingResponse):
                         for name, value in (("event", event.event), ("id", event.id), ("retry", event.retry))
                         if value is not None
                     ]
-                    lines.append("data: " + _json_payload(event.data, item_model))
-                    yield ("\n".join(lines) + "\n\n").encode("utf-8")
+                    lines.append("data: " + _json_payload(event.data, item_model, self._request))
+                    for chunk in _chunks("\n".join(lines) + "\n\n", max_chunk_bytes):
+                        yield chunk
             finally:
-                if pending is not None:
-                    pending.cancel()
-                    await asyncio.gather(pending, return_exceptions=True)
+                await driver.aclose()
 
         super().__init__(
             encoded(),
@@ -489,7 +672,7 @@ class NDJSONResponse(StreamingResponse):
             idle_timeout (float): Maximum time allowed between source items.
             max_duration (float): Maximum response streaming duration.
             cleanup_timeout (float): Maximum time to await producer cleanup.
-            max_chunk_bytes (int): Maximum size of each streamed chunk in bytes.
+            max_chunk_bytes (int): Maximum size of each streamed chunk in bytes. Longer items are sent in several chunks.
         """
         validate_response_model(item_model)
         source = aiter(items)
@@ -502,7 +685,8 @@ class NDJSONResponse(StreamingResponse):
                 bytes: The serialized item followed by a newline.
             """
             async for item in source:
-                yield (_json_payload(item, item_model) + "\n").encode("utf-8")
+                for chunk in _chunks(_json_payload(item, item_model, self._request) + "\n", max_chunk_bytes):
+                    yield chunk
 
         super().__init__(
             encoded(),

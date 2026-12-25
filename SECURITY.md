@@ -144,7 +144,9 @@ Flasgo ships with security features enabled by default, but deployment still mat
   treat the accepted value as an HTTP redirect target, not as a filesystem path.
 - Underscore-prefixed fields on response dataclasses are serialization-private at every nested dataclass level.
   Ordinary mapping keys are not filtered, so exclude secrets explicitly when returning dictionaries.
-- Put a reverse proxy or edge service in front of the app for TLS termination and network controls.
+- Put a reverse proxy or edge service in front of the app for TLS termination and network controls. If it runs on another
+  host, set Uvicorn's `--forwarded-allow-ips` to its address, and to nothing else.
+- `before_request` hooks do not run for WebSockets. Protect WebSocket routes with `authorize()`.
 
 Thank you for helping keep Flasgo secure.
 

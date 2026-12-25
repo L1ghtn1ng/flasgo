@@ -5,8 +5,20 @@ Flasgo keeps Flask-style routing and a small API surface, but it runs as ASGI an
 ## Key differences
 
 - Route decorators stay familiar: `@app.get(...)`, `@app.post(...)`, and Flask-style converters such as `<int:user_id>`.
-- Route handlers can be sync or async.
-- `request.form` becomes `await request.form()`.
+- Route handlers can be sync or async. Plain `def` handlers run in worker threads (`SYNC_WORKER_THREADS`, default 40,
+  limits how many run at once), so existing blocking code does not hold up other requests. As in Flask, all sync code in
+  one request runs on one thread. Do not make blocking calls inside `async def` handlers. A sqlite3 connection that a `def`
+  dependency opens works in `def` handlers only, unless you pass `check_same_thread=False`.
+- `request.form` becomes `await request.form()`. As in Flask, `form["name"]` answers `400` if the field is missing.
+- `after_request` hooks do not run for responses made from an exception, such as `abort(404)`. Register
+  `@app.errorhandler(HTTPException)` to change those. A hook may return nothing to keep the response.
+- Returned strings are `text/plain`, not HTML. Use `Response.html(...)`.
+- `@app.errorhandler(...)` takes exception classes, not status numbers.
+- Session changes are dropped when a handler calls `abort()`, except for a logout. Return a response with an error status to
+  keep them.
+- `/users` and `/users/` are different paths, and neither redirects to the other. In a blueprint with a prefix, `@bp.get("")` serves
+  the prefix itself.
+- `current_user` is anonymous on routes without `@app.authorize(...)`.
 - `await request.json()` and `await request.text()` raise `400` responses with fix-oriented messages when the body is malformed.
 - `redirect(...)` and `jsonify(...)` are available as first-party helpers.
 - The built-in dev server supports `reload=True`, but production should run on an ASGI server such as `uvicorn`.
@@ -382,6 +394,8 @@ uv run uvicorn app:app --host 0.0.0.0 --port 8000 --workers 4
 For production, run behind a real ASGI server and keep Flasgo security settings aligned with your deployment boundary:
 
 - Set `DEBUG=False`
+- Use `functools.wraps` in your decorators. Without it, `authorize()` on one side of the decorator does not protect a route on
+  the other side. `flasgo check --deploy` reports that (`FG014`)
 - Use a private `SECRET_KEY` containing at least 32 characters
 - Set explicit `ALLOWED_HOSTS`
 - Keep `CSRF_ENABLED=True` for browser-facing apps

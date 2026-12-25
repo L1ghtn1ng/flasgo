@@ -130,6 +130,109 @@ def test_messages_after_close_report_that_the_socket_is_closed() -> None:
     _run(check)
 
 
+@pytest.mark.parametrize(
+    ("incoming", "code"),
+    [
+        ({"type": "websocket.receive", "text": "{not json"}, 1007),
+        ({"type": "websocket.receive", "bytes": b"x"}, 1003),
+        ({"type": "websocket.receive", "text": "x" * 17}, 1009),
+        ({"type": "websocket.disconnect", "code": 1001}, 1001),
+    ],
+)
+def test_sending_to_a_client_that_was_closed_for_its_message_reports_a_disconnect(incoming: Message, code: int) -> None:
+    """A broadcast that skips clients that left must also skip one that sent something invalid."""
+
+    async def check() -> None:
+        websocket = await _accepted([incoming], [])
+        with pytest.raises(WebSocketDisconnect):
+            await websocket.receive_json()
+        for send in (websocket.send_text("x"), websocket.send_bytes(b"x"), websocket.send_json({}), websocket.receive_text()):
+            with pytest.raises(WebSocketDisconnect) as gone:
+                await send
+            assert gone.value.code == code
+
+    _run(check)
+
+
+def test_sending_to_a_client_over_the_message_rate_reports_a_disconnect() -> None:
+    async def check() -> None:
+        websocket = await _accepted([{"type": "websocket.receive", "text": "1"}] * 61, [])
+        assert [item async for item in websocket.iter_json()] == [1] * 60
+        with pytest.raises(WebSocketDisconnect) as gone:
+            await websocket.send_text("x")
+        assert gone.value.code == 1008
+
+    _run(check)
+
+
+def test_client_counts_as_gone_while_its_close_message_waits() -> None:
+    """The close message waits if the client does not read. Other tasks may send to the same object meanwhile."""
+
+    async def check() -> None:
+        waiting, released = asyncio.Event(), asyncio.Event()
+        incoming = [{"type": "websocket.connect"}, {"type": "websocket.receive", "text": "{"}]
+
+        async def receive() -> Message:
+            return incoming.pop(0)
+
+        async def send(message: Message) -> None:
+            if message["type"] == "websocket.close":
+                waiting.set()
+                await released.wait()
+            elif waiting.is_set():
+                raise RuntimeError("Unexpected ASGI message 'websocket.send', after sending 'websocket.close'.")
+
+        websocket = WebSocket({"type": "websocket"}, receive, send, max_message_bytes=16, max_messages_per_minute=60)
+        await websocket.receive_connect()
+        await websocket.accept()
+        reading = asyncio.create_task(websocket.receive_json())
+        await waiting.wait()
+        with pytest.raises(WebSocketDisconnect):
+            await websocket.send_text("x")
+        released.set()
+        with pytest.raises(WebSocketDisconnect):
+            await reading
+
+    _run(check)
+
+
+def test_server_that_already_dropped_the_client_reports_a_disconnect() -> None:
+    """Servers refuse messages with ``RuntimeError`` after a ping timeout, before ``receive()`` reports the disconnect."""
+
+    async def check() -> None:
+        dropped = False
+
+        async def receive() -> Message:
+            return {"type": "websocket.connect"}
+
+        async def send(message: Message) -> None:
+            if dropped:
+                raise RuntimeError("Unexpected ASGI message 'websocket.send', after sending 'websocket.close'.")
+
+        websocket = WebSocket({"type": "websocket"}, receive, send, max_message_bytes=16, max_messages_per_minute=60)
+        await websocket.receive_connect()
+        await websocket.accept()
+        await websocket.send_text("x")
+        dropped = True
+        for _ in range(2):
+            with pytest.raises(WebSocketDisconnect) as gone:
+                await websocket.send_text("x")
+            assert gone.value.code == 1006
+        assert websocket.disconnected
+
+    _run(check)
+
+
+def test_server_error_before_acceptance_is_not_a_disconnect() -> None:
+    async def check() -> None:
+        websocket = _socket([], [], send_error=RuntimeError("server"))
+        await websocket.receive_connect()
+        with pytest.raises(RuntimeError, match="server"):
+            await websocket.accept()
+
+    _run(check)
+
+
 def test_deny_validates_status_and_falls_back_to_a_policy_close() -> None:
     async def check() -> None:
         sent: list[Message] = []

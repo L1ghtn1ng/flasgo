@@ -1,13 +1,19 @@
 import copy
-import inspect
 import json
 import re
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Protocol, Self, runtime_checkable
+from datetime import date, datetime, timedelta
+from datetime import time as dt_time
+from decimal import Decimal
+from functools import partial
+from types import FunctionType, MethodType
+from typing import Any, Generic, Protocol, Self, runtime_checkable
 from urllib.parse import urlsplit
 
 from ._request import Request
+from ._threads import call_for_request
 
 
 @dataclass(slots=True)
@@ -82,7 +88,66 @@ class HasScope:
     scope: str
 
     def has_permission(self, request: Request, user: User) -> bool:
-        return self.scope in user.scopes
+        scopes: object = user.scopes
+        # OAuth writes scopes as one string. Searching in it would find "admin" in "non-admin".
+        return self.scope in (scopes.split() if isinstance(scopes, str) else user.scopes)
+
+
+# Of other types written in C, ``==`` may ignore a part of what they hold.
+_PLAIN_TYPES = (str, bytes, int, float, complex, bool, range, date, datetime, dt_time, timedelta, Decimal, re.Pattern)
+
+
+def is_same_permission(first: PermissionLike, second: PermissionLike) -> bool:
+    """Return whether two permissions check the same, such as two ``IsOwner()`` objects. When in doubt, they do not."""
+    try:
+        return _is_equal(first, second)
+    except Exception:  # Comparing may run code of the application.
+        return False
+
+
+def _is_equal(first: Any, second: Any, depth: int = 0) -> bool:
+    """Compare values by type and contents, because few permission classes define ``__eq__``."""
+    if first is second:
+        return True
+    if type(first) is not type(second) or depth > 8:
+        return False
+    if isinstance(first, FunctionType):  # Such as the two that calling ``require_role("admin")`` twice returns.
+        same_code = first.__code__ == second.__code__ and first.__globals__ is second.__globals__
+        return same_code and _is_equal(_function_state(first), _function_state(second), depth + 1)
+    if isinstance(first, MethodType):
+        return first.__func__ is second.__func__ and _is_equal(first.__self__, second.__self__, depth + 1)
+    if type(first) is partial:
+        return _is_equal((first.func, first.args, first.keywords), (second.func, second.args, second.keywords), depth + 1)
+    if type(first) in {list, tuple, deque}:
+        return len(first) == len(second) and all(_is_equal(*items, depth + 1) for items in zip(first, second, strict=True))
+    if type(first) in {set, frozenset}:
+        return len(first) == len(second) <= 100 and all(any(_is_equal(item, other, depth + 1) for other in second) for item in first)
+    if type(first) is dict:
+        return first.keys() == second.keys() and all(_is_equal(value, second[key], depth + 1) for key, value in first.items())
+    classes = type(first).__mro__[:-1]
+    written_in_python = ["__firstlineno__" in base.__dict__ or base is Generic for base in classes]
+    if type(first).__eq__ is not object.__eq__:
+        if not first == second:  # noqa: SIM201 - ``__ne__`` may say something else
+            return False
+        if not any(written_in_python):
+            return type(first) in _PLAIN_TYPES
+    elif not all(written_in_python):
+        return False  # Such as a lock, which does not show its state.
+    # ``__eq__`` may be inherited from a class that does not know all of the attributes.
+    if any(_keeps_state_elsewhere(value) for base in classes for value in base.__dict__.values()):
+        return False
+    return _is_equal(object.__getstate__(first), object.__getstate__(second), depth + 1)
+
+
+def _keeps_state_elsewhere(attribute: object) -> bool:
+    """Return whether a class attribute is a descriptor written in Python, which may store the values of the instances anywhere."""
+    kind = type(attribute)
+    return hasattr(kind, "__set__") and any("__firstlineno__" in base.__dict__ for base in kind.__mro__)
+
+
+def _function_state(function: FunctionType) -> tuple[object, ...]:
+    variables = [cell.cell_contents for cell in function.__closure__ or ()]
+    return variables, function.__defaults__, function.__kwdefaults__, function.__dict__
 
 
 def extract_bearer_token(authorization_header: str | None, *, scheme: str = "Bearer") -> str | None:
@@ -95,6 +160,15 @@ def extract_bearer_token(authorization_header: str | None, *, scheme: str = "Bea
     return token or None
 
 
+def request_bearer_token(request: Request, *, scheme: str = "Bearer") -> str | None:
+    """Return the request's bearer token, or ``None`` if it has several ``Authorization`` headers.
+
+    A proxy in front of the application may have checked another one than Flasgo would use.
+    """
+    values = request.header_values("authorization")
+    return extract_bearer_token(values[0], scheme=scheme) if len(values) == 1 else None
+
+
 def bearer_token_backend(
     validate_token: TokenValidator,
     *,
@@ -103,15 +177,11 @@ def bearer_token_backend(
     normalized_scheme = scheme.strip() or "Bearer"
 
     async def backend(request: Request) -> AuthResult:
-        token = extract_bearer_token(
-            request.headers.get("authorization"),
-            scheme=normalized_scheme,
-        )
+        token = request_bearer_token(request, scheme=normalized_scheme)
         if token is None:
             return AuthResult(user=None, challenge=normalized_scheme)
 
-        resolved = validate_token(token)
-        candidate = await resolved if inspect.isawaitable(resolved) else resolved
+        candidate = await call_for_request(request, validate_token, token)
         if not isinstance(candidate, User):
             return AuthResult(user=None, challenge=normalized_scheme)
         return AuthResult(user=candidate, challenge=None)

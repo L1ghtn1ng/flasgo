@@ -1,4 +1,5 @@
 import socket
+import time
 from collections.abc import Callable
 
 import pytest
@@ -132,12 +133,11 @@ def test_ssrf_async_resolution_timeout_fails_closed(
             )
         )
 
-        async def slow_getaddrinfo(*args: object, **kwargs: object) -> list[AddrInfo]:
-            await asyncio.sleep(5)
+        def slow_getaddrinfo(*args: object, **kwargs: object) -> list[AddrInfo]:
+            time.sleep(0.2)
             return []
 
-        loop = asyncio.get_running_loop()
-        monkeypatch.setattr(loop, "getaddrinfo", slow_getaddrinfo)
+        monkeypatch.setattr(socket, "getaddrinfo", slow_getaddrinfo)
         with pytest.raises(SSRFViolation):
             await guard.aresolve_url("https://example.com/path")
 
