@@ -15,9 +15,11 @@ from typing import Any, cast, override
 from ._request import Request
 from ._threads import wait_for_future
 from .contracts import project_response, response_budget, validate_response_model
-from .response import Response, status_allows_body
+from .response import _CONTROL_RE, Response, status_allows_body
 from .types import Receive, Send
 
+# ``json.dumps`` builds an encoder per call for non-default options. The encoder holds only these options.
+_COMPACT_JSON = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 _MAX_ACTIVE_CLEANUPS = 128
 _MAX_PENDING_CLEANUPS = 128
 _cleanup_lock = threading.Lock()  # Guards the three collections below, which all event loops share.
@@ -450,7 +452,7 @@ class ServerSentEvent:
                 characters, or if retry is not an integer from 0 through 2,147,483,647.
         """
         for value in (self.event, self.id):
-            if value is not None and (not isinstance(value, str) or len(value) > 1024 or any(ord(c) < 32 or ord(c) == 127 for c in value)):
+            if value is not None and (not isinstance(value, str) or len(value) > 1024 or _CONTROL_RE.search(value)):
                 raise ValueError("SSE event/id must be bounded strings without control characters.")
         if self.retry is not None and (
             isinstance(self.retry, bool) or not isinstance(self.retry, int) or not 0 <= self.retry <= 2_147_483_647
@@ -471,7 +473,7 @@ def _json_payload(value: object, model: object, request: Request | None) -> str:
         str: The projected value serialized as UTF-8-compatible JSON.
     """
     payload = project_response(model, value, response_budget(request))
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return _COMPACT_JSON.encode(payload)
 
 
 def _chunks(text: str, size: int) -> Iterator[bytes]:

@@ -2022,7 +2022,7 @@ class Flasgo(RouteDecorators):
         if id(response) not in tracked:
             tracked.add(id(response))
             dependencies = req.scope["flasgo.dependencies"]
-            dependencies.request_stack.push_async_callback(response._aclose_after_response)
+            dependencies.request_stack.open().push_async_callback(response._aclose_after_response)
 
     async def _prepare_response(self, req: Request, response: Response, *, persist_session: bool = True) -> None:
         """Prepare an HTTP response with request, security, CORS, session, CSRF, and finalization metadata."""
@@ -2406,6 +2406,8 @@ class Flasgo(RouteDecorators):
         allowed_methods: set[str] = set()
         upper_method = method.upper()
         for route in self._routes:
+            if not path.startswith(route.literal_prefix):
+                continue
             if upper_method in route.methods:
                 result = route.match(path, method)
                 if result is not None:
@@ -2417,7 +2419,7 @@ class Flasgo(RouteDecorators):
         return None, allowed_methods
 
     def _path_has_cors(self, path: str) -> bool:
-        return any(route.cors is not None and route.path_matches(path) for route in self._routes)
+        return any(route.cors is not None and path.startswith(route.literal_prefix) and route.path_matches(path) for route in self._routes)
 
     def _otel_route_template(self, path: str) -> str | None:
         """
@@ -2431,7 +2433,7 @@ class Flasgo(RouteDecorators):
         """
         fallback: str | None = None
         for route in self._routes:
-            if route.path_matches(path):
+            if path.startswith(route.literal_prefix) and route.path_matches(path):
                 if route.raw_path in self.settings.OTEL_EXCLUDED_PATHS:
                     return route.raw_path
                 fallback = fallback or route.raw_path
@@ -2879,8 +2881,10 @@ def _was_emptied(current: Session, before: Session | None) -> bool:
 
 def _copy_session(current: Session) -> Session:
     """Copy loaded session state so failed dispatch can roll back before error handling."""
+    data = current.data
     return Session(
-        copy.deepcopy(current.data),
+        # Most requests carry no session data, and deepcopy is costly even for an empty dictionary.
+        copy.deepcopy(data) if data or type(data) is not dict else {},
         modified=current.modified,
         _session_id=current._session_id,
         _stored=current._stored,

@@ -77,7 +77,8 @@ def parse_query_params(scope: Scope) -> dict[str, list[str]]:
 
 def scope_header_values(scope: Scope, name: bytes) -> tuple[str, ...]:
     """Return every value of a lowercase header name from an ASGI scope, preserving duplicates."""
-    return tuple(value.decode("latin-1") for key, value in scope.get("headers", []) if key.lower() == name)
+    size = len(name)
+    return tuple([value.decode("latin-1") for key, value in scope.get("headers", []) if len(key) == size and key.lower() == name])
 
 
 def _reject_json_constant(value: str) -> Any:
@@ -101,12 +102,16 @@ _BRACKET_STEPS = bytes.maketrans(b"[{]}", b"\1\1\2\2")
 MAX_JSON_NESTING = 128
 
 
+# ``json.loads`` builds a decoder per call for non-default options. The decoder holds only these options.
+_JSON_DECODER = json.JSONDecoder(parse_constant=_reject_json_constant, parse_float=_parse_json_float)
+
+
 def loads_json(text: str, *, max_nesting: int = MAX_JSON_NESTING) -> Any:
     """Parse request JSON, raising ``ValueError`` for anything that could not be sent back out.
 
     An application that relays such a value to other clients would fail for them.
     """
-    value = json.loads(text, parse_constant=_reject_json_constant, parse_float=_parse_json_float)
+    value = _JSON_DECODER.decode(text)
     if _exceeds_json_nesting(text, max_nesting):
         raise ValueError("JSON is nested too deeply.")
     if _SURROGATE_ESCAPE_RE.search(text):
@@ -166,6 +171,23 @@ def _parse_cookie_values(cookie_headers: list[str]) -> dict[str, list[str]]:
     return cookies
 
 
+def _cookie_values(cookie_headers: tuple[str, ...], name: str) -> tuple[str, ...]:
+    """Return every value of one cookie, exactly as ``_parse_cookie_values`` would collect them."""
+    values: list[str] = []
+    if name:  # nameless cookies are never exposed
+        for cookie_header in cookie_headers:
+            for chunk in cookie_header.split(";"):
+                # The substring test only skips cookies that cannot match; the exact comparison below decides.
+                if name in chunk:
+                    key, separator, value = chunk.partition("=")
+                    if separator and key.strip(_COOKIE_WHITESPACE) == name:
+                        values.append(value.strip(_COOKIE_WHITESPACE))
+    return tuple(values)
+
+
+_PARAM_NAME_END_RE = re.compile("[=;]")
+
+
 def _parse_header_params(value: str) -> tuple[str, dict[str, str]]:
     """Split a ``value; name=param`` header into its lowercased main value and parameters in one linear pass.
 
@@ -185,32 +207,44 @@ def _parse_header_params(value: str) -> tuple[str, dict[str, str]]:
     index = end
     while index < length:
         index += 1  # skip ';'
-        name_end = index
-        while name_end < length and value[name_end] not in "=;":
-            name_end += 1
-        name = value[index:name_end].strip().lower()
-        if name_end >= length or value[name_end] == ";":
+        if index < length and value[index] in "=;":
+            name_end = index  # An empty name: skip the regex, so a header full of separators stays cheap.
+        else:
+            name_match = _PARAM_NAME_END_RE.search(value, index)
+            if name_match is None:
+                break
+            name_end = name_match.start()
+        if value[name_end] == ";":
             index = name_end
             continue
+        name = value[index:name_end].strip().lower()
         index = name_end + 1
         while index < length and value[index] in " \t":
             index += 1
         if index < length and value[index] == '"':
             index += 1
-            pieces: list[str] = []
             start = index
-            while index < length and value[index] != '"':
-                if value[index] == "\\" and index + 1 < length and value[index + 1] in '"\\':
-                    pieces.append(value[start:index])
-                    start = index + 1
-                    index += 2
-                    continue
-                index += 1
-            pieces.append(value[start:index])
-            param = "".join(pieces)
-            index += 1  # skip the closing quote (or step past the end of an unterminated value)
-            while index < length and value[index] != ";":
-                index += 1
+            index = value.find('"', start)
+            if index < 0:
+                index = length
+            if value.find("\\", start, index) < 0:
+                param = value[start:index]
+            else:
+                pieces: list[str] = []
+                index = start
+                while index < length and value[index] != '"':
+                    if value[index] == "\\" and index + 1 < length and value[index + 1] in '"\\':
+                        pieces.append(value[start:index])
+                        start = index + 1
+                        index += 2
+                        continue
+                    index += 1
+                pieces.append(value[start:index])
+                param = "".join(pieces)
+            # Continue after the closing quote; an unterminated value has none and ends the header.
+            index = value.find(";", index + 1)
+            if index < 0:
+                index = length
         else:
             param_end = value.find(";", index)
             if param_end < 0:
@@ -433,13 +467,13 @@ def _find_multipart_delimiter(body: bytes, marker: bytes, offset: int) -> tuple[
     return -1, False
 
 
-def _split_multipart_parts(body: bytes, boundary: bytes, *, max_parts: int) -> list[bytes]:
-    """Split a multipart body into raw parts with one linear scan, enforcing ``max_parts`` as parts are found."""
+def _split_multipart_parts(body: bytes, boundary: bytes, *, max_parts: int) -> list[tuple[int, int]]:
+    """Return each raw part's ``(start, end)`` in one linear scan, enforcing ``max_parts`` as parts are found."""
     marker = b"--" + boundary
     index, closing = _find_multipart_delimiter(body, marker, 0)
     if index < 0:
         raise HTTPException(400, _MALFORMED_MULTIPART)
-    parts: list[bytes] = []
+    parts: list[tuple[int, int]] = []
     while not closing:
         start = body.index(b"\n", index + len(marker)) + 1
         next_index, closing = _find_multipart_delimiter(body, marker, start)
@@ -448,7 +482,7 @@ def _split_multipart_parts(body: bytes, boundary: bytes, *, max_parts: int) -> l
         end = next_index
         if end > start and body[end - 1] == 0x0A:
             end -= 2 if end - 1 > start and body[end - 2] == 0x0D else 1
-        parts.append(body[start : max(start, end)])
+        parts.append((start, max(start, end)))
         if len(parts) > max_parts:
             raise _RequestRejection(413, "Multipart form data exceeds MAX_MULTIPART_PARTS.", "multipart_limit")
         index = next_index
@@ -463,26 +497,28 @@ def _decode_part_header_text(raw: bytes) -> str:
         return raw.decode("latin-1")
 
 
-def _parse_part_headers(part: bytes) -> tuple[dict[str, str], bytes]:
-    """Split one raw part into lowercased headers (last value wins) and its payload."""
-    if not part:
+def _parse_part_headers(body: bytes, start: int, end: int) -> tuple[dict[str, str], bytes]:
+    """Split the raw part ``body[start:end]`` into lowercased headers (last value wins) and its payload."""
+    if start == end:
         return {}, b""
-    if part.startswith((b"\r\n", b"\n")):
-        return {}, part[2 if part.startswith(b"\r\n") else 1 :]
+    if body.startswith((b"\r\n", b"\n"), start, end):
+        return {}, body[start + (2 if body.startswith(b"\r\n", start, end) else 1) : end]
     limit = MAX_MULTIPART_PART_HEADER_BYTES
-    crlf = part.find(b"\r\n\r\n", 0, limit + 4)
-    lf = part.find(b"\n\n", 0, limit + 2)
-    candidates = [(position, size) for position, size in ((crlf, 4), (lf, 2)) if position >= 0]
-    if candidates:
-        header_end, separator = min(candidates)
+    crlf = body.find(b"\r\n\r\n", start, min(end, start + limit + 4))
+    # Whichever blank line comes first ends the headers, so a bare-LF one only matters before the CRLF one.
+    lf = body.find(b"\n\n", start, crlf if crlf >= 0 else min(end, start + limit + 2))
+    if lf >= 0:
+        header_end, payload_start = lf, lf + 2
+    elif crlf >= 0:
+        header_end, payload_start = crlf, crlf + 4
     else:
         # RFC 2046 allows a part with headers and no body (no blank line before the next delimiter).
-        header_end, separator = len(part.rstrip(b"\r\n")), len(part) - len(part.rstrip(b"\r\n"))
-    if header_end > limit:
+        header_end, payload_start = start + len(body[start:end].rstrip(b"\r\n")), end
+    if header_end - start > limit:
         raise _RequestRejection(413, "Multipart part headers exceed the size limit.", "multipart_limit")
     headers: dict[str, str] = {}
     current: str | None = None
-    for line in _decode_part_header_text(part[:header_end]).replace("\r\n", "\n").split("\n"):
+    for line in _decode_part_header_text(body[start:header_end]).replace("\r\n", "\n").split("\n"):
         if line[:1] in (" ", "\t") and current is not None:
             headers[current] = f"{headers[current]} {line.strip()}"
             continue
@@ -491,7 +527,7 @@ def _parse_part_headers(part: bytes) -> tuple[dict[str, str], bytes]:
             raise HTTPException(400, "Malformed multipart form data. Part header lines must be 'Name: value'.")
         current = name.strip().lower()
         headers[current] = value.strip()
-    return headers, part[header_end + separator :]
+    return headers, body[payload_start:end]
 
 
 def _decode_part_payload(payload: bytes, transfer_encoding: str | None) -> bytes:
@@ -531,8 +567,8 @@ def _parse_multipart_form(
     fields: dict[str, list[str]] = {}
     files: dict[str, list[UploadedFile]] = {}
     fields_seen = 0
-    for raw_part in _split_multipart_parts(body, boundary_bytes, max_parts=max_parts):
-        headers, raw_payload = _parse_part_headers(raw_part)
+    for start, end in _split_multipart_parts(body, boundary_bytes, max_parts=max_parts):
+        headers, raw_payload = _parse_part_headers(body, start, end)
         part_type, type_params = _parse_content_type(headers.get("content-type"))
         if part_type.startswith("multipart/"):
             raise HTTPException(
@@ -657,8 +693,7 @@ class Request:
     def cookie_values(self, name: str) -> tuple[str, ...]:
         """Return every value for an exact, case-sensitive cookie name."""
 
-        parsed = _parse_cookie_values(list(self.header_values("cookie")))
-        return tuple(parsed.get(name, ()))
+        return _cookie_values(self.header_values("cookie"), name)
 
     @property
     def client_ip(self) -> str | None:

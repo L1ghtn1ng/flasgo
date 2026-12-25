@@ -14,6 +14,8 @@ from .response import _validate_set_cookie
 from .types import Message, Receive, Scope, Send
 
 _SUBPROTOCOL_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+# ``json.dumps`` builds an encoder per call for non-default options. The encoder holds only these options.
+_JSON_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 _SENDABLE_CLOSE_CODES = frozenset({1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014})
 
 if TYPE_CHECKING:
@@ -179,7 +181,7 @@ class WebSocket:
         await self._send_message({"type": "websocket.send", "bytes": value})
 
     async def send_json(self, value: Any) -> None:
-        text = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        text = _JSON_ENCODER.encode(value)
         # A lone surrogate cannot be encoded; replace it instead of failing the connection.
         await self.send_text(text.encode("utf-8", "replace").decode("utf-8"))
 

@@ -99,12 +99,15 @@ class Route(_PathPattern):
     public: bool = False
     response_model: object = None
     route_id: str = field(init=False, repr=False)
+    literal_prefix: str = field(init=False, repr=False)
     _matcher: _GroupMatcher = field(init=False, repr=False)
     _casts: dict[str, Callable[[str], Any]] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         _validate_route(self.raw_path, self.name)
         self._matcher, self._casts = _compile_path(self.raw_path)
+        # Literal text before the first parameter (the whole path when there is none). A path without it cannot match.
+        self.literal_prefix = _PARAM_PATTERN.split(self.raw_path, maxsplit=1)[0]
         # Stable identity for shared rate-limit buckets, computed once rather than per request.
         self.route_id = json.dumps([self.raw_path, sorted(self.methods)])
 
@@ -207,6 +210,9 @@ def _route_shape(path: str) -> str:
     return _PARAM_PATTERN.sub(lambda match: f"<{match.group('converter') or 'str'}>", path)
 
 
+# Registering a route compares it with every existing one and re-sorts them all, so these pure functions of the declared
+# path are cached. They only ever see paths from route registration, never a request path.
+@lru_cache(maxsize=4096)
 def _route_contract_shape(path: str) -> str:
     """Normalize all parameter declarations to one contract placeholder."""
     return _PARAM_PATTERN.sub("<>", path)
@@ -217,6 +223,7 @@ def _route_parameter_names(path: str) -> tuple[str, ...]:
     return tuple(match.group("name") for match in _PARAM_PATTERN.finditer(path))
 
 
+@lru_cache(maxsize=4096)
 def _route_specificity(path: str) -> tuple[int, int, int]:
     """Rank routes so literal and narrower converter matches take precedence."""
     matches = list(_PARAM_PATTERN.finditer(path))
@@ -232,6 +239,10 @@ def routes_overlap(left: str, right: str) -> bool:
     complete alphabet for the built-in converters. Product-state traversal is
     bounded by the product of the two route automata sizes.
     """
+    left_prefix, right_prefix = (_PARAM_PATTERN.split(path, maxsplit=1)[0] for path in (left, right))
+    if not left_prefix.startswith(right_prefix) and not right_prefix.startswith(left_prefix):
+        # A path in both languages would have to start with both literal prefixes.
+        return False
     alphabet = frozenset(left + right + "0123456789/\n\x00")
     first = _route_automaton(left, alphabet)
     second = _route_automaton(right, alphabet)

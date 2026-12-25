@@ -28,7 +28,7 @@ HTTP_TOKEN_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 # these patterns do it without a Python-level loop.
 _COOKIE_TEXT_RE = re.compile(r"[\x20-\x7e\x80-\xff]*")
 _HEADER_TEXT_RE = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
-_CONTROL_CHARACTER_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 # The name under which the response side has always exposed the shared header mapping.
@@ -83,7 +83,9 @@ class Response:
             # Servers refuse such a value after the handler has finished, and it may come from the client.
             if value and isinstance(value, str) and (value[0] in " \t" or value[-1] in " \t"):
                 self.headers[name] = value.strip(" \t")
-        _validate_headers(self.headers)
+        if not _all_headers_plain(self.headers):
+            for name, value in self.headers.items():
+                _validate_header(name, value)
         for cookie in self.cookies:
             _validate_set_cookie(cookie)
 
@@ -391,16 +393,21 @@ def _tuple_to_response(
     return response
 
 
-def _validate_headers(headers: Mapping[str, str]) -> None:
-    """Validate all headers at once, and one by one only if that fails, to name the invalid one."""
-    if "set-cookie" not in headers and all(headers) and HTTP_TOKEN_RE.fullmatch("".join(headers)):
-        try:
-            if _HEADER_TEXT_RE.fullmatch("".join(headers.values())):
-                return
-        except TypeError:  # A value is not a string.
-            pass
-    for name, value in headers.items():
-        _validate_header(name, value)
+def _all_headers_plain(headers: ResponseHeaders) -> bool:
+    """Return whether every name is a token and every value is text that any header, even ``Set-Cookie``, may contain.
+
+    Headers can change between ``prepare`` calls, so each call checks all of them; joining them first makes that cheap.
+    ``False`` does not mean invalid: :func:`_validate_header` then decides header by header, and raises the error.
+    """
+    # What send() emits, even if a subclass overrides items(). Copied because an override may return a one-shot iterator.
+    items = [*headers.items()]
+    names = [name for name, _ in items]
+    try:
+        values = "".join([value for _, value in items])
+        # Joining would hide an empty name, so that is checked separately.
+        return "" not in names and HTTP_TOKEN_RE.fullmatch("".join(names)) is not None and _COOKIE_TEXT_RE.fullmatch(values) is not None
+    except TypeError:  # A non-string name or value.
+        return False
 
 
 def _validate_header(name: str, value: str) -> None:
@@ -413,7 +420,7 @@ def _validate_header(name: str, value: str) -> None:
         raise TypeError(f"Header {name!r} must be a string, not {type(value).__name__}.")
     if not _HEADER_TEXT_RE.fullmatch(value):
         # Reject every control character except HTAB here, rather than letting the server fail mid-response.
-        if _CONTROL_CHARACTER_RE.search(value.replace("\t", "")):
+        if _CONTROL_RE.search(value.replace("\t", "")):
             raise ValueError(f"Invalid header value for {name!r}")
         raise ValueError(f"HTTP header {name!r} is not Latin-1 encodable.")
     if name.lower() == "set-cookie":
@@ -423,7 +430,7 @@ def _validate_header(name: str, value: str) -> None:
 def _validate_set_cookie(value: str) -> None:
     """Reject C0 controls, DEL, and unencodable values before cookie emission."""
     if not _COOKIE_TEXT_RE.fullmatch(value):
-        if _CONTROL_CHARACTER_RE.search(value):
+        if _CONTROL_RE.search(value):
             raise ValueError("Invalid Set-Cookie value.")
         raise ValueError("Set-Cookie values must be Latin-1 encodable.")
 
@@ -440,7 +447,7 @@ def is_safe_redirect_target(location: str) -> bool:
     """
 
     # urlsplit() ignores surrounding whitespace, as browsers do, so the prefix check below must not see any either.
-    if not location or location != location.strip() or _CONTROL_CHARACTER_RE.search(location):
+    if not location or location != location.strip() or _CONTROL_RE.search(location):
         return False
     normalized = location.replace("\\", "/")
     try:

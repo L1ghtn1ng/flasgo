@@ -14,6 +14,8 @@
   two lacks `functools.wraps`. It is logged at startup too.
 - `WEBSOCKET_SEND_TIMEOUT_SECONDS` (default `20`) limits how long a message to a WebSocket client may wait.
 - `@bp.get("")` on a blueprint with a prefix serves the prefix itself.
+- `python -m benchmarks.requests` measures in-process request overhead with the default security settings, browser-like
+  headers, and session and CSRF cookies.
 - `AGENTS.md` with rules for changes to Flasgo, first of all a security check of every fix and feature.
 
 ### Changed
@@ -55,9 +57,19 @@
   does so for a permission that does not accept `(request, user)`, which includes `@app.authorize` without parentheses.
 - Requests with several `Authorization` headers are not authenticated by `bearer_token_backend()` and `jwt_backend()`.
 - Outbound URLs whose host has more than 256 addresses are rejected, and so is the Azure platform address `168.63.129.16`.
-- Responses are built faster: headers are checked together, and plain data in a `response_model` is no longer copied value by
-  value. Compared with 0.12.0, a simple request to an `async def` handler takes about 10 to 25% less time. One to a `def`
-  handler that does almost nothing takes about 30 to 60% longer, because it moves to a worker thread and back.
+- Requests take less framework time. Response header and cookie validation, host checks, route lookup, cookie parsing,
+  CORS origin parsing, and the setup of unused dependency scopes are cheaper; no check was removed. Compared with 0.12.0, a
+  simple request to an `async def` handler takes about 15 to 35% less time. One to a `def` handler that does almost nothing
+  takes about 20% longer, because it moves to a worker thread and back.
+- Typed request bodies and `response_model` projection are faster, most of all for lists of models. Plain data in a
+  `response_model` is no longer copied value by value.
+- Multipart parsing copies uploaded data once instead of twice.
+- Static files up to 64 KiB are opened, read, and closed in one worker-thread call. If the first read of a static file
+  fails, the request now fails before a response is started, as it already did when the file could not be opened.
+- WebSocket, SSE, and NDJSON messages reuse JSON encoders and decoders.
+- In-process rate limit checks are faster for clients with a long request history. A rule looks back no further than its own
+  limit, so a low limit stays cheap in a `scope` shared with rules that keep many more requests.
+- Applications with many routes start faster.
 - `date`, `datetime`, and `UUID` text longer than 64 characters is rejected, and unknown fields beyond 32 per object
   count toward `MAX_VALIDATION_WORK`.
 - Outbound URLs with a backslash or a space in the host or credentials, or with an IPv6 zone ID, are rejected.
@@ -241,7 +253,8 @@
 - Two decorators that add a guard to the same parameter are told apart in more cases, for example if the role is held in a
   `NamedTuple`, a string subclass, or another dependency.
 - Unknown charset names in a request no longer make Python search for a module each time, and upload filenames are cleaned in
-  one pass. A 1 MB request with thousands of them blocked the event loop for one to three seconds.
+  one pass. A 1 MB request with thousands of them blocked the event loop for one to three seconds. Keep
+  `MAX_REQUEST_BODY_BYTES` as low as the application allows: parsing other crafted multipart headers is linear but not free.
 - A request model with a name that is unknown at runtime is no longer resolved again for every object in the request.
 - Exception text in the text log cannot send control sequences to a terminal, and tracebacks of rejected outbound URLs do not
   contain the credentials in the URL.

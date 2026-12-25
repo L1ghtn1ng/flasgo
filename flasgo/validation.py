@@ -101,6 +101,24 @@ class ValidationBudget:
     max_issues: int = 100
     work: int = 0
 
+    def accept_exact(self, annotation: object, value: object, depth: int) -> bool:
+        """Charge for and accept any value for ``Any``, or one that is exactly the plain scalar ``annotation``.
+
+        This is the outcome of ``_validate_value`` for the bulk of a payload, without building an error location. It
+        returns False, charging nothing, whenever full validation is needed, including when a limit would be exceeded.
+        """
+        if depth > self.max_depth or self.work >= self.max_work:
+            return False
+        if annotation is Any:
+            self.work += 1
+            return True
+        if type(value) is not annotation:
+            return False
+        if annotation is str or annotation is int or annotation is bool or (annotation is float and math.isfinite(cast(float, value))):
+            self.work += 1
+            return True
+        return False
+
     def consume(self, *, location: tuple[LocationPart, ...], depth: int) -> None:
         if depth > self.max_depth:
             raise _problem(
@@ -250,6 +268,9 @@ def validate_form_model(
 def to_jsonable(value: object) -> object:
     """Convert supported values to JSON data without dataclass-private fields."""
 
+    kind = type(value)
+    if kind is str or kind is int or kind is float or kind is bool or value is None:
+        return value
     if is_dataclass(value) and not isinstance(value, type):
         # Underscore-prefixed fields are private by convention and are never serialized.
         return {
@@ -440,14 +461,52 @@ def _validate_value(
     depth: int,
 ) -> object:
     budget.consume(location=location, depth=depth)
-    annotation = _unwrap_annotated(annotation)
+    if type(annotation) is not type:  # a plain class is never Annotated
+        annotation = _unwrap_annotated(annotation)
+    # Scalars first: they are the bulk of any payload and need none of the dataclass or typing introspection below.
+    if annotation is str:
+        if isinstance(value, str):
+            return value
+        raise _problem(location, "type_error", "Expected a string.")
+    if annotation is bool:
+        if isinstance(value, bool):
+            return value
+        if from_text and isinstance(value, str):
+            normalized = value.lower()
+            if normalized in {"true", "1", "on"}:
+                return True
+            if normalized in {"false", "0", "off"}:
+                return False
+        raise _problem(location, "type_error", "Expected a boolean.")
+    if annotation is int:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if from_text and isinstance(value, str) and _INTEGER_TEXT.fullmatch(value):
+            try:
+                return int(value, 10)
+            except ValueError:
+                pass
+        raise _problem(location, "type_error", "Expected an integer.")
+    if annotation is float:
+        parsed: float | None = None
+        try:
+            # JSON integers are unbounded, so float() can overflow; treat that like any other non-finite number.
+            if (isinstance(value, int | float) and not isinstance(value, bool)) or (
+                from_text and isinstance(value, str) and _FLOAT_TEXT.fullmatch(value)
+            ):
+                parsed = float(value)
+        except OverflowError, ValueError:
+            parsed = None
+        if parsed is not None and math.isfinite(parsed):
+            return parsed
+        raise _problem(location, "type_error", "Expected a finite number.")
     if annotation is Any or annotation is object or annotation is inspect.Signature.empty:
         return value
     if annotation is None or annotation is types.NoneType:
         if value is None:
             return None
         raise _problem(location, "type_error", "Expected null.")
-    if is_dataclass(annotation) and isinstance(annotation, type):
+    if isinstance(annotation, type) and is_dataclass(annotation):
         if isinstance(value, annotation):
             # Dependency providers hand back constructed models; rebuilding would copy managed resources.
             return value
@@ -455,7 +514,7 @@ def _validate_value(
             raise _problem(location, "type_error", "Expected an object.")
         mapped_value = cast(Mapping[str, object], value)
         hints = _model_hints(annotation)
-        input_fields = tuple(item for item in fields(annotation) if item.init)
+        input_fields = [item for item in fields(annotation) if item.init]
         known = {item.name for item in input_fields}
         issues: list[ValidationIssue] = []
         unknown = 0
@@ -474,22 +533,28 @@ def _validate_value(
                 break
         kwargs: dict[str, object] = {}
         for model_field in input_fields:
-            if _issues_truncated(issues):
+            if issues and _issues_truncated(issues):
                 break
-            if model_field.name not in mapped_value:
+            name = model_field.name
+            if name not in mapped_value:
                 if model_field.default is MISSING and model_field.default_factory is MISSING:
                     extend_validation_issues(
                         issues,
-                        (ValidationIssue((*location, model_field.name), "missing", "Field is required."),),
+                        (ValidationIssue((*location, name), "missing", "Field is required."),),
                         location=location,
                         budget=budget,
                     )
                 continue
+            field_type = hints.get(name, model_field.type)
+            item = mapped_value[name]
+            if (field_type is Any or type(item) is field_type) and budget.accept_exact(field_type, item, depth + 1):
+                kwargs[name] = item
+                continue
             try:
-                kwargs[model_field.name] = _validate_value(
-                    hints.get(model_field.name, model_field.type),
-                    mapped_value[model_field.name],
-                    location=(*location, model_field.name),
+                kwargs[name] = _validate_value(
+                    field_type,
+                    item,
+                    location=(*location, name),
                     from_text=False,
                     budget=budget,
                     depth=depth + 1,
@@ -506,11 +571,17 @@ def _validate_value(
             # A model's __post_init__ may reject a combination of individually valid fields.
             raise _problem(location, "value_error", "Value is not valid for this model.") from exc
 
-    origin = _collection_origin(annotation) or get_origin(annotation)
-    args = get_args(annotation)
+    origin, args = _origin_and_args(annotation)
+    if origin is None:
+        origin = _collection_origin(annotation)
     if origin is Union:
         failures: list[_InvalidValue] = []
+        accepts_null = value is None and types.NoneType in args
         for member in args:
+            if accepts_null and (member is str or member is int or member is bool or member is float):
+                # ``str | None`` with null: the scalar is certain to reject it, so charge its work without raising.
+                budget.consume(location=location, depth=depth + 1)
+                continue
             try:
                 return _validate_value(
                     member,
@@ -559,12 +630,16 @@ def _validate_value(
         items: list[object] = []
         issues: list[ValidationIssue] = []
         for index, item in enumerate(value):
-            if _issues_truncated(issues):
+            if issues and _issues_truncated(issues):
                 break
+            member_type = args[index] if fixed_tuple else item_type
+            if (member_type is Any or type(item) is member_type) and budget.accept_exact(member_type, item, depth + 1):
+                items.append(item)
+                continue
             try:
                 items.append(
                     _validate_value(
-                        args[index] if fixed_tuple else item_type,
+                        member_type,
                         item,
                         location=(*location, index),
                         from_text=from_text,
@@ -592,8 +667,11 @@ def _validate_value(
         result: dict[str, object] = {}
         issues = []
         for key, item in value.items():
-            if _issues_truncated(issues):
+            if issues and _issues_truncated(issues):
                 break
+            if (item_type is Any or type(item) is item_type) and budget.accept_exact(item_type, item, depth + 1):
+                result[str(key)] = item
+                continue
             try:
                 result[str(key)] = _validate_value(
                     item_type,
@@ -635,42 +713,6 @@ def _validate_value(
             if value == member.value and type(value) is type(member.value):
                 return member
         raise _problem(location, "enum_error", "Value is not a valid enum member.")
-    if annotation is str:
-        if isinstance(value, str):
-            return value
-        raise _problem(location, "type_error", "Expected a string.")
-    if annotation is bool:
-        if isinstance(value, bool):
-            return value
-        if from_text and isinstance(value, str):
-            normalized = value.lower()
-            if normalized in {"true", "1", "on"}:
-                return True
-            if normalized in {"false", "0", "off"}:
-                return False
-        raise _problem(location, "type_error", "Expected a boolean.")
-    if annotation is int:
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-        if from_text and isinstance(value, str) and _INTEGER_TEXT.fullmatch(value):
-            try:
-                return int(value, 10)
-            except ValueError:
-                pass
-        raise _problem(location, "type_error", "Expected an integer.")
-    if annotation is float:
-        parsed: float | None = None
-        try:
-            # JSON integers are unbounded, so float() can overflow; treat that like any other non-finite number.
-            if (isinstance(value, int | float) and not isinstance(value, bool)) or (
-                from_text and isinstance(value, str) and _FLOAT_TEXT.fullmatch(value)
-            ):
-                parsed = float(value)
-        except OverflowError, ValueError:
-            parsed = None
-        if parsed is not None and math.isfinite(parsed):
-            return parsed
-        raise _problem(location, "type_error", "Expected a finite number.")
     if annotation is UUID:
         if isinstance(value, UUID):
             return value
@@ -891,9 +933,17 @@ def _alias_arguments(alias: TypeAliasType, arguments: tuple[Any, ...]) -> dict[o
     return given
 
 
+_LITERAL_ALIAS = type(Literal[""])
+
+
 def _unwrap_annotated(annotation: object) -> object:
     """Return the type behind ``Annotated``, ``Final``, ``NewType``, and ``type`` aliases."""
-    if type(annotation) is type:  # An ordinary class. This runs for every value in a request.
+    kind = type(annotation)
+    # Never wrapped, and much cheaper to test. This runs for every value in a request.
+    if kind is type or kind is Union or kind is _LITERAL_ALIAS:
+        return annotation
+    # Such as list[int]. The origin tells it from ``Page[int]``, where ``Page`` is a ``type`` alias.
+    if kind is types.GenericAlias and type(cast(types.GenericAlias, annotation).__origin__) is type:
         return annotation
     while True:
         if isinstance(annotation, NewType):
@@ -996,6 +1046,21 @@ def _accepts_json(annotation: type[Any]) -> bool:
 
 
 _VARIADIC = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+
+
+def _origin_and_args(annotation: object) -> tuple[object, tuple[Any, ...]]:
+    """Return ``get_origin(annotation), get_args(annotation)``, without those calls for the common annotation kinds."""
+    if isinstance(annotation, type):
+        return None, ()
+    kind = type(annotation)
+    if kind is types.GenericAlias:  # list[int], but not a typing or Callable alias
+        alias = cast(types.GenericAlias, annotation)
+        return alias.__origin__, alias.__args__
+    if kind is Union:
+        return Union, cast(types.UnionType, annotation).__args__
+    if kind is _LITERAL_ALIAS:
+        return Literal, cast(Any, annotation).__args__
+    return get_origin(annotation), get_args(annotation)
 
 
 # Plain ASCII decimal text only: int()/float() also accept "1_000", surrounding spaces, and non-ASCII digits.

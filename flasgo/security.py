@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
-from functools import cache
+from functools import cache, lru_cache
 from typing import Literal, get_type_hints
 from urllib.parse import urlsplit
 
@@ -21,7 +21,7 @@ from ._clients import client_key, wider_client_key
 from ._request import Request
 from ._session import hmac_digest
 from ._threads import wait_for_future
-from .response import Response
+from .response import HTTP_TOKEN_RE, Response
 
 _CSRF_TOKEN_VERSION = "v1"  # noqa: S105 - a token format version, not a secret
 _CSRF_SIGNING_SALT = "flasgo.csrf"
@@ -55,6 +55,10 @@ def default_security_headers() -> dict[str, str]:
 
 _SAME_SITE_VALUES = {"lax": "Lax", "strict": "Strict", "none": "None"}
 _COOKIE_NAME_PUNCTUATION = frozenset("!#$%&'*+-.^_`|~")
+# Ordinary cookie parts, accepted with one linear match. Anything else goes through the per-character checks, which
+# decide whether it is valid and raise the error. These must never match a string those checks would reject.
+_PLAIN_COOKIE_VALUE_RE = re.compile(r"[!-+\--:<-~]*")  # printable ASCII except space, comma, and semicolon
+_PLAIN_COOKIE_PATH_RE = re.compile(r"[ -:<-~]+")  # printable ASCII except semicolon
 
 
 def build_set_cookie(
@@ -89,6 +93,8 @@ def build_set_cookie(
 
 
 def _validate_cookie_path(path: str) -> None:
+    if isinstance(path, str) and _PLAIN_COOKIE_PATH_RE.fullmatch(path):
+        return
     if not path:
         raise ValueError("Invalid cookie path: must not be empty.")
     # RFC 6265 allows printable US-ASCII except ';' in cookie paths.
@@ -150,6 +156,8 @@ class StrictBoolFields:
 
 def _validate_cookie_value(value: str) -> None:
     """Reject cookie values containing forbidden control characters or separators."""
+    if isinstance(value, str) and _PLAIN_COOKIE_VALUE_RE.fullmatch(value):
+        return
     if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
         raise ValueError("Invalid cookie value: contains control characters.")
     if any(char in value for char in (";", ",", " ")):
@@ -158,6 +166,8 @@ def _validate_cookie_value(value: str) -> None:
 
 def validate_cookie_name(name: str) -> None:
     """Require a non-empty ASCII HTTP token for a cookie name."""
+    if isinstance(name, str) and HTTP_TOKEN_RE.fullmatch(name):
+        return
     if not name or any(not char.isascii() or not (char.isalnum() or char in _COOKIE_NAME_PUNCTUATION) for char in name):
         raise ValueError("Invalid cookie name: must be a non-empty ASCII HTTP token.")
 
@@ -263,8 +273,13 @@ def _ipv6_literal(value: str) -> str | None:
     return None if address.scope_id is not None else str(address)
 
 
+@lru_cache(maxsize=1024)
 def allowed_host_pattern(pattern: str) -> str | None:
-    """Normalize an ``ALLOWED_HOSTS`` entry, or return ``None`` when it is not a valid host pattern."""
+    """Normalize an ``ALLOWED_HOSTS`` entry, or return ``None`` when it is not a valid host pattern.
+
+    Every request checks each entry, so results are cached. Only pass configured patterns, never a request's Host
+    value: request-controlled strings would evict the configured ones.
+    """
     raw = pattern.strip().lower()
     if raw.startswith("."):
         suffix = raw.removesuffix(".")

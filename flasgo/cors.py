@@ -240,10 +240,14 @@ def _canonical_origin(value: str) -> str | None:
     if not host or any(character.isspace() for character in host):
         return None
     try:
-        host = ipaddress.ip_address(host).compressed
+        # Every IPv6 address contains ":" and every IPv4 address ends in a digit; other hosts would only make the parser raise.
+        address = ipaddress.ip_address(host).compressed if ":" in host or host[-1].isdigit() else None
     except ValueError:
-        if _DNS_HOST_RE.fullmatch(host) is None:
-            return None
+        address = None
+    if address is not None:
+        host = address
+    elif _DNS_HOST_RE.fullmatch(host) is None:
+        return None
     if ":" in host:
         host = f"[{host}]"
     default_port = 443 if scheme == "https" else 80

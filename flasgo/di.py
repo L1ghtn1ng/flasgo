@@ -2,7 +2,7 @@ import inspect
 from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from types import TracebackType
-from typing import Any, Union, cast, get_args, get_origin, is_protocol, override
+from typing import Any, Self, Union, cast, get_args, get_origin, is_protocol
 
 from ._callables import provider_key
 from ._request import Request
@@ -31,8 +31,29 @@ from .validation import (
 )
 
 
-class _DependencyStack(AsyncExitStack):
-    @override
+class _DependencyStack:
+    """Exit stack created on first use, because most requests never open a dependency resource."""
+
+    __slots__ = ("_stack",)
+
+    def __init__(self) -> None:
+        self._stack: AsyncExitStack | None = None
+
+    def open(self) -> AsyncExitStack:
+        """Return the underlying stack for registering resources, creating it when needed."""
+        if self._stack is None:
+            self._stack = AsyncExitStack()
+        return self._stack
+
+    def __getattr__(self, name: str) -> Any:
+        """Forward the ``AsyncExitStack`` methods, such as ``push_async_callback``, for code that registers its own cleanup."""
+        if name.startswith("_"):  # copy and pickle probe these before the object is initialised
+            raise AttributeError(name)
+        return getattr(self.open(), name)
+
+    async def __aenter__(self) -> Self:
+        return self
+
     async def __aexit__(
         self,
         exc_type: type[BaseException] | None,
@@ -45,7 +66,7 @@ class _DependencyStack(AsyncExitStack):
         Returns:
                 bool: Always `False`; raises `RuntimeError` if an exception was suppressed by a dependency provider.
         """
-        if await super().__aexit__(exc_type, exc, traceback):
+        if self._stack is not None and await self._stack.__aexit__(exc_type, exc, traceback):
             raise RuntimeError("Dependency providers must not suppress application exceptions.")
         return False
 
@@ -89,9 +110,9 @@ class DependencyContext:
         """
         stack = self.function_stack if marker.scope == "function" else self.request_stack
         if inspect.isasyncgen(result):
-            return await stack.enter_async_context(asynccontextmanager(lambda: result)())
+            return await stack.open().enter_async_context(asynccontextmanager(lambda: result)())
         if inspect.isgenerator(result):
-            return await stack.enter_async_context(self.thread.generator_context(result))
+            return await stack.open().enter_async_context(self.thread.generator_context(result))
         return await result if inspect.isawaitable(result) else result
 
     async def close_request(self, exc: BaseException | None = None) -> None:
@@ -113,6 +134,8 @@ async def resolve_endpoint_arguments(
     Returns:
         dict[str, Any]: Resolved endpoint argument values.
     """
+    if not plan.dependencies and not plan.bindings:
+        return {}
     cache: dict[tuple[object, str], object] = {}
     body_cache: dict[str, object] = {}
     budget = ValidationBudget(

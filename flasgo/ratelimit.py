@@ -3,6 +3,7 @@ import heapq
 import inspect
 import math
 import time
+from bisect import bisect_right
 from collections import Counter, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -219,19 +220,23 @@ class RateLimiter:
 
     @staticmethod
     def _decide(rule: RateLimitRule, request_times: deque[float], *, now: float) -> RateLimitDecision:
+        # Timestamps are appended in ascending order, so the entries still inside this rule's window form a suffix. Only the
+        # newest ``rule.requests`` entries can matter. Looking no further back keeps a rule with a low limit cheap on a
+        # shared scope with a long history, because a deque reaches an entry by walking there from the nearest end.
         cutoff = now - rule.window_seconds
-        recent_times = [timestamp for timestamp in request_times if timestamp > cutoff]
-        if len(recent_times) >= rule.requests:
+        total = len(request_times)
+        if total >= rule.requests and request_times[-rule.requests] > cutoff:
             # A shared scope can hold more entries than this rule allows; the request becomes possible once
             # enough of them expire to bring the count below the limit, not when the oldest one expires.
-            blocking = recent_times[len(recent_times) - rule.requests]
-            retry_after = _seconds_until(blocking + rule.window_seconds, now=now)
+            retry_after = _seconds_until(request_times[-rule.requests] + rule.window_seconds, now=now)
             return RateLimitDecision(allowed=False, limit=rule.requests, remaining=0, reset_after=retry_after, retry_after=retry_after)
-        oldest = recent_times[0] if recent_times else now
+        first_recent = bisect_right(request_times, cutoff, lo=max(0, total - rule.requests))
+        recent_count = total - first_recent
+        oldest = request_times[first_recent] if recent_count else now
         return RateLimitDecision(
             allowed=True,
             limit=rule.requests,
-            remaining=max(0, rule.requests - len(recent_times) - 1),
+            remaining=max(0, rule.requests - recent_count - 1),
             reset_after=_seconds_until(oldest + rule.window_seconds, now=now),
             retry_after=0,
         )

@@ -24,6 +24,25 @@ def _read_static_chunk(handle: BinaryIO, limit: int) -> bytes:
     return handle.read(min(limit, _STREAM_CHUNK_SIZE))
 
 
+def _open_and_read_first_chunk(path: Path) -> tuple[BinaryIO | None, os.stat_result, bytes]:
+    """Open a file, stat that handle, and read its first chunk. Blocking; run it in a worker thread.
+
+    A file that fits in one chunk is closed here and returned without a handle. That spares small assets one
+    worker-thread round trip each for reading and closing.
+    """
+    handle = _open_static_file(path)
+    try:
+        stat = os.fstat(handle.fileno())
+        chunk = _read_static_chunk(handle, stat.st_size)
+    except BaseException:
+        handle.close()
+        raise
+    if len(chunk) == stat.st_size:
+        handle.close()
+        return None, stat, chunk
+    return handle, stat, chunk
+
+
 class StaticFileResponse(Response):
     """Stream a contained static file without buffering it on the event loop."""
 
@@ -58,10 +77,12 @@ class StaticFileResponse(Response):
             await super().send(send, head_only=head_only)
             return
 
-        handle = None if head_only else await asyncio.to_thread(_open_static_file, self._path)
+        handle: BinaryIO | None = None
+        chunk = b""
+        if not head_only:
+            handle, stat, chunk = await asyncio.to_thread(_open_and_read_first_chunk, self._path)
         try:
-            if handle is not None:
-                stat = os.fstat(handle.fileno())
+            if not head_only:
                 self._size = stat.st_size
                 self.headers["etag"] = _etag(stat)
                 self.headers["last-modified"] = _http_date(stat.st_mtime)
@@ -69,19 +90,15 @@ class StaticFileResponse(Response):
             raw_headers = [(key.encode("latin-1"), value.encode("latin-1")) for key, value in self.headers.items()]
             raw_headers.extend((b"set-cookie", cookie.encode("latin-1")) for cookie in self.cookies)
             await send({"type": "http.response.start", "status": self.status_code, "headers": raw_headers})
-            if handle is None:
-                await send({"type": "http.response.body", "body": b"", "more_body": False})
-                return
-
             # The file can be overwritten in place meanwhile, but the client was told this length.
-            remaining = self._size
+            remaining = 0 if head_only else self._size
             while remaining:
-                chunk = await asyncio.to_thread(_read_static_chunk, handle, remaining)
                 if not chunk:
                     # Without a final message, the server closes the connection, so the client sees that data is missing.
                     raise RuntimeError(f"The static file {self._path.name!r} became shorter while it was sent.")
                 remaining -= len(chunk)
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                chunk = await asyncio.to_thread(_read_static_chunk, handle, remaining) if remaining and handle is not None else b""
             await send({"type": "http.response.body", "body": b"", "more_body": False})
         finally:
             if handle is not None:
