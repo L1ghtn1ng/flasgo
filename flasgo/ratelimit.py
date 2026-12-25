@@ -22,6 +22,8 @@ _UNKNOWN_QUOTA = 2**31
 _NETWORKS = "\0networks"
 _COMPLETE_ATTR = "__flasgo_rate_limits_complete__"
 
+# The times of a network's requests, and the last time that still counts.
+type _Earlier = tuple[deque[float], float]
 type RateLimitKeyFunc = Callable[[Request], str | None]
 
 
@@ -111,6 +113,8 @@ class RateLimiter:
         self.max_keys = max_keys
         self._buckets: dict[tuple[str, str], deque[float]] = {}
         self._bucket_windows: dict[tuple[str, str], float] = {}
+        # The last request of the client's network from before a bucket was created, if those count for the client as well.
+        self._bucket_starts: dict[tuple[str, str], float] = {}
         # Min-heap of (expiry, bucket) with lazy deletion: an entry is stale once its bucket was extended, widened,
         # or removed. It finds expired buckets and the exact next expiry without scanning every bucket.
         # One heap per scope, whose capacity is separate so that filling one route's table cannot block the others.
@@ -186,10 +190,14 @@ class RateLimiter:
                 while request_times and request_times[0] <= cutoff:
                     request_times.popleft()
 
-            earlier = {bucket_key: self._network_history(bucket_key, now) for bucket_key in buckets if bucket_key in by_address}
-            decisions = [self._decide(rule, buckets[bucket_key], now=now, earlier=earlier.get(bucket_key)) for bucket_key, rule in entries]
+            earlier = {key: self._earlier_requests(key, times, now) for key, times in buckets.items() if key in by_address}
+            decisions = [self._decide(rule, buckets[key], now=now, earlier=earlier.get(key)) for key, rule in entries]
             if all(decision.allowed for decision in decisions):
                 for bucket_key, request_times in buckets.items():
+                    if not request_times:
+                        self._bucket_starts.pop(bucket_key, None)
+                        if (inherited := earlier.get(bucket_key)) is not None:
+                            self._bucket_starts[bucket_key] = inherited[1]
                     request_times.append(now)
                     while len(request_times) > limits[bucket_key]:
                         request_times.popleft()
@@ -219,21 +227,26 @@ class RateLimiter:
         new = {key for key, _rule in entries if key[0] == scope and key not in self._buckets}
         return bool(new) and self._scope_sizes[scope] + len(new) > self.max_keys
 
-    def _network_history(self, bucket_key: tuple[str, str], now: float) -> deque[float] | None:
-        """Return the requests counted for the client's wider network, if there are any that have not expired."""
+    def _earlier_requests(self, bucket_key: tuple[str, str], request_times: deque[float], now: float) -> _Earlier | None:
+        """Return the requests counted for the client's network before the client had a bucket of its own.
+
+        They count for the client too, or it would get a second quota as soon as there is room for its bucket. What its
+        neighbours do afterwards does not concern it.
+        """
         networks = bucket_key[0] + _NETWORKS
         if not self._scope_sizes.get(networks):
             return None  # The usual case: the scope has not been full recently.
+        until = self._bucket_starts.get(bucket_key)
+        if request_times and until is None:
+            return None
         self._expire(networks, now)
-        return self._buckets.get(network_bucket(bucket_key))
+        network_times = self._buckets.get(network_bucket(bucket_key))
+        if not network_times:
+            return None
+        return network_times, until if request_times and until is not None else network_times[-1]
 
     @staticmethod
-    def _decide(rule: RateLimitRule, request_times: deque[float], *, now: float, earlier: deque[float] | None = None) -> RateLimitDecision:
-        """Decide whether a rule allows a request.
-
-        ``earlier`` holds the requests counted for the client's network while the scope was full. Those before the client's
-        own first request count too, or the client would get a second quota as soon as there is room for its own bucket.
-        """
+    def _decide(rule: RateLimitRule, request_times: deque[float], *, now: float, earlier: _Earlier | None = None) -> RateLimitDecision:
         # Timestamps are appended in ascending order, so the entries still inside this rule's window form a suffix. Only the
         # newest ``rule.requests`` entries can matter. Looking no further back keeps a rule with a low limit cheap on a
         # shared scope with a long history, because a deque reaches an entry by walking there from the nearest end.
@@ -247,15 +260,16 @@ class RateLimiter:
         first_recent = bisect_right(request_times, cutoff, lo=max(0, total - rule.requests))
         recent_count = total - first_recent
         oldest = request_times[first_recent] if recent_count else now
-        if earlier:
-            end = bisect_right(earlier, request_times[0]) if request_times else len(earlier)
-            start = bisect_right(earlier, cutoff, lo=max(0, end - rule.requests), hi=end)
+        if earlier is not None:
+            network_times, until = earlier
+            end = bisect_right(network_times, until)
+            start = bisect_right(network_times, cutoff, lo=max(0, end - rule.requests), hi=end)
             missing = rule.requests - recent_count
             if end - start >= missing:
-                retry_after = _seconds_until(earlier[end - missing] + rule.window_seconds, now=now)
+                retry_after = _seconds_until(network_times[end - missing] + rule.window_seconds, now=now)
                 return RateLimitDecision(allowed=False, limit=rule.requests, remaining=0, reset_after=retry_after, retry_after=retry_after)
             if end > start:
-                oldest = earlier[start]
+                oldest = network_times[start]
                 recent_count += end - start
         return RateLimitDecision(
             allowed=True,
@@ -312,6 +326,7 @@ class RateLimiter:
         if self._buckets.pop(key, None) is not None:
             self._scope_sizes[key[0]] -= 1
         self._bucket_windows.pop(key, None)
+        self._bucket_starts.pop(key, None)
 
     @staticmethod
     def _capacity_decision(rule: RateLimitRule, *, next_expiry: float, now: float) -> RateLimitDecision:

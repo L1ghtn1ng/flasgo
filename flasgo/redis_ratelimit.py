@@ -12,18 +12,18 @@ local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
 local max_keys = tonumber(ARGV[1])
 local member = ARGV[2]
-local n = #KEYS / 5
+local n = #KEYS / 6
 -- KEYS holds a registry, bucket, window, and quota key per rule, then the bucket of the client's network, or the same bucket
--- again if there is none. Each scope has its own registry and capacity.
+-- again if there is none, and a start key. Each scope has its own registry and capacity.
 local windows, keep, missing, seen = {}, {}, {}, {}
 for i = 1, n do
-    local registry, key = KEYS[5*i-4], KEYS[5*i-3]
+    local registry, key = KEYS[6*i-5], KEYS[6*i-4]
     -- ARGV holds a limit and window per rule, then the longest window and largest limit sharing the bucket's scope.
-    windows[key] = math.max(windows[key] or 0, tonumber(redis.call('GET', KEYS[5*i-2])) or 0, tonumber(ARGV[4*i+1]))
+    windows[key] = math.max(windows[key] or 0, tonumber(redis.call('GET', KEYS[6*i-3])) or 0, tonumber(ARGV[4*i+1]))
     -- Other processes may know rules with larger quotas. Nothing may be dropped from a bucket that was also written by a
     -- version that does not store quotas. That version leaves the quota with another expiry than the window, or without one.
-    local quota = tonumber(redis.call('GET', KEYS[5*i-1]))
-    local current = quota and redis.call('PTTL', KEYS[5*i-1]) == redis.call('PTTL', KEYS[5*i-2])
+    local quota = tonumber(redis.call('GET', KEYS[6*i-2]))
+    local current = quota and redis.call('PTTL', KEYS[6*i-2]) == redis.call('PTTL', KEYS[6*i-3])
     if current or redis.call('EXISTS', key) == 0 then
         keep[key] = math.max(keep[key] or 0, quota or 0, tonumber(ARGV[4*i+2]))
     end
@@ -49,23 +49,29 @@ if wait > 0 then
     -- Also say which rules lack a bucket, so that the caller can count those clients in another way.
     local refused = {}
     for i = 1, n do
-        if full[KEYS[5*i-4]] and not redis.call('ZSCORE', KEYS[5*i-4], KEYS[5*i-3]) then refused[#refused+1] = i end
+        if full[KEYS[6*i-5]] and not redis.call('ZSCORE', KEYS[6*i-5], KEYS[6*i-4]) then refused[#refused+1] = i end
     end
     return {{-1, wait}, refused}
 end
-local results, allowed = {}, true
+local results, allowed, starts = {}, true, {}
 for i = 1, n do
-    local key, network = KEYS[5*i-3], KEYS[5*i]
+    local key, network = KEYS[6*i-4], KEYS[6*i-1]
     local limit = tonumber(ARGV[4*i-1])
     local window = tonumber(ARGV[4*i])
     redis.call('ZREMRANGEBYSCORE', key, '-inf', now - windows[key])
     local count = redis.call('ZCOUNT', key, '(' .. (now-window), '+inf')
     local first = redis.call('ZRANGEBYSCORE', key, '(' .. (now-window), '+inf', 'WITHSCORES', 'LIMIT', 0, 1)
-    local inherited, before = 0, '+inf'
-    if network ~= key and count < limit then
-        -- Requests counted for the client's network while the scope was full, before the client's own first request. Without
-        -- them, the client would get a second quota as soon as there is room for its own bucket.
-        before = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')[2] or before
+    if network ~= key and not starts[key] then
+        -- The last request of the client's network from before the bucket was created. Up to there they count for the client,
+        -- or it would get a second quota as soon as there is room for its bucket. What its neighbours do later does not count.
+        if redis.call('EXISTS', key) == 1 then
+            starts[key] = redis.call('GET', KEYS[6*i])
+        else
+            starts[key] = redis.call('ZRANGE', network, -1, -1, 'WITHSCORES')[2]
+        end
+    end
+    local inherited, before = 0, starts[key]
+    if before and count < limit then
         inherited = redis.call('ZCOUNT', network, '(' .. (now-window), before)
         if inherited > 0 then
             first = redis.call('ZRANGEBYSCORE', network, '(' .. (now-window), before, 'WITHSCORES', 'LIMIT', 0, 1)
@@ -91,7 +97,7 @@ for i = 1, n do
 end
 seen = {}
 for i = 1, n do
-    local registry, key = KEYS[5*i-4], KEYS[5*i-3]
+    local registry, key = KEYS[6*i-5], KEYS[6*i-4]
     if not seen[key] then
         seen[key] = true
         if allowed then
@@ -102,8 +108,9 @@ for i = 1, n do
         if last[2] then
             local expiry = tonumber(last[2]) + windows[key]
             redis.call('PEXPIREAT', key, expiry)
-            redis.call('SET', KEYS[5*i-2], windows[key], 'PXAT', expiry)
-            if keep[key] then redis.call('SET', KEYS[5*i-1], keep[key], 'PXAT', expiry) end
+            redis.call('SET', KEYS[6*i-3], windows[key], 'PXAT', expiry)
+            if keep[key] then redis.call('SET', KEYS[6*i-2], keep[key], 'PXAT', expiry) end
+            if starts[key] then redis.call('SET', KEYS[6*i], starts[key], 'PXAT', expiry) end
             redis.call('ZADD', registry, expiry, key)
             local newest = redis.call('ZREVRANGE', registry, 0, 0, 'WITHSCORES')
             redis.call('PEXPIREAT', registry, tonumber(newest[2]))
@@ -201,7 +208,8 @@ class RedisRateLimiter:
         for (rule, _endpoint_id), bucket, network in zip(rules, buckets, networks, strict=True):
             key = self._bucket_key(bucket)
             network_key = key if network == bucket else self._bucket_key(network)
-            keys.extend((self.store.key("ratelimit-registry:" + bucket[0]), key, key + ":window", key + ":quota", network_key))
+            registry = self.store.key("ratelimit-registry:" + bucket[0])
+            keys.extend((registry, key, key + ":window", key + ":quota", network_key, key + ":start"))
             shared = shared_scope(rule, req)
             args.extend((rule.requests, math.ceil(rule.window_seconds * 1000), math.ceil(shared.window_seconds * 1000), shared.requests))
         return await self.store.evaluate(_LIMIT_SCRIPT, keys, args)

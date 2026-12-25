@@ -2000,6 +2000,41 @@ def test_room_for_a_new_bucket_does_not_give_a_client_a_second_quota(monkeypatch
     asyncio.run(main())
 
 
+def test_neighbours_cannot_use_up_the_quota_of_a_client_with_its_own_bucket(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    monkeypatch.setattr("flasgo.ratelimit.time.monotonic", lambda: now)
+    limiter = RateLimiter(max_keys=1)
+
+    async def check(client: str, scope: str = "login") -> tuple[bool, int]:
+        decision = await limiter.check(RateLimitRule(3, 60, scope=scope), _request(client), endpoint_id="unused")
+        return decision.allowed, decision.remaining
+
+    async def main() -> None:
+        nonlocal now
+        assert await check("198.51.100.1") == (True, 2)
+        # At the same moment, and later: the scope is full, so the network of both is counted.
+        assert await check("198.51.100.2") == (True, 2)
+        now = 20.0
+        assert await check("198.51.100.1") == (True, 1)
+        now = 61.0
+        assert [await check("198.51.100.3") for _ in range(3)] == [(True, 2), (True, 1), (True, 0)]
+        assert await check("198.51.100.1") == (True, 1)
+        now = 81.0  # Of its own requests, only the one at 61 seconds is left.
+        assert await check("198.51.100.1") == (True, 1)
+
+        # This client takes over what its network used before, but nothing from after that.
+        now = 200.0
+        await limiter.check(RateLimitRule(3, 10, scope="short"), _request("192.0.2.1"), endpoint_id="unused")
+        now = 205.0
+        assert await check("203.0.113.1", "short") == (True, 2)
+        now = 211.0
+        assert await check("203.0.113.1", "short") == (True, 1)
+        assert [await check("203.0.113.2", "short") for _ in range(2)] == [(True, 1), (True, 0)]
+        assert await check("203.0.113.1", "short") == (True, 0)
+
+    asyncio.run(main())
+
+
 def test_clients_of_a_network_get_quotas_of_their_own_again(monkeypatch: pytest.MonkeyPatch) -> None:
     """Requests that keep arriving after a scope was full must not keep a network on one shared quota."""
     now = 0.0

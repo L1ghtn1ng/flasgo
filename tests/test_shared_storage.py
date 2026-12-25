@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import time
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -16,6 +17,7 @@ from flasgo import (
     ServerSideSessions,
     Session,
     StoreUnavailable,
+    redis_ratelimit,
     session,
 )
 from flasgo.exceptions import HTTPException
@@ -466,6 +468,47 @@ def test_redis_room_for_a_new_bucket_does_not_give_a_client_a_second_quota(redis
             denied = await limiter.check(login, request_for("198.51.100.7"), endpoint_id="unused")
             assert (denied.allowed, denied.remaining) == (False, 0)
             assert 50 <= denied.retry_after <= 60
+        finally:
+            await store.aclose()
+
+    asyncio.run(main())
+
+
+def test_redis_neighbours_cannot_use_up_the_quota_of_a_client_with_its_own_bucket(redis_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = redis_ratelimit._LIMIT_SCRIPT.replace("redis.call('TIME')", "{redis.call('GET', ARGV[#ARGV]), 0}")
+    assert script != redis_ratelimit._LIMIT_SCRIPT
+
+    async def main() -> None:
+        store = RedisStore.from_url(redis_url, namespace="neighbours-" + uuid4().hex)
+        limiter = RedisRateLimiter(store, max_keys=1)
+        login = RateLimitRule(3, 60, scope="login")
+        short, long = RateLimitRule(3, 10, scope="short"), RateLimitRule(3, 60, scope="short")
+        clock, start = store.key("clock"), int(time.time()) + 3600  # In the future, so that no key expires during the test.
+        evaluate = store.evaluate
+
+        async def evaluate_at_clock(_script: str, keys: list[str], args: list[Any]) -> Any:
+            return await evaluate(script, keys, [*args, clock])
+
+        monkeypatch.setattr(store, "evaluate", evaluate_at_clock)
+
+        async def check(second: int, client: str, rule: RateLimitRule = login) -> tuple[bool, int]:
+            await evaluate("return redis.call('SET', KEYS[1], ARGV[1], 'EX', 60)", [clock], [start + second])
+            decision = await limiter.check(rule, request_for(client), endpoint_id="unused")
+            return decision.allowed, decision.remaining
+
+        try:
+            assert await check(0, "198.51.100.1") == (True, 2)
+            assert await check(0, "198.51.100.2") == (True, 2)  # In the same millisecond.
+            assert await check(20, "198.51.100.1") == (True, 1)
+            assert [await check(61, "198.51.100.3") for _ in range(3)] == [(True, 2), (True, 1), (True, 0)]
+            assert await check(61, "198.51.100.1") == (True, 1)
+            assert await check(81, "198.51.100.1") == (True, 1)
+            # This client takes over what its network used before, but nothing from after that.
+            await check(200, "192.0.2.1", short)
+            assert await check(205, "203.0.113.1", long) == (True, 2)
+            assert await check(211, "203.0.113.1", long) == (True, 1)
+            assert [await check(211, "203.0.113.2", long) for _ in range(2)] == [(True, 1), (True, 0)]
+            assert await check(211, "203.0.113.1", long) == (True, 0)
         finally:
             await store.aclose()
 
