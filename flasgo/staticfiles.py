@@ -18,7 +18,8 @@ from .types import Send
 _STREAM_CHUNK_SIZE = 64 * 1024
 _MAX_CHECKED_SIZE = 1024 * 1024
 # Where HTML, CSS, and XML files name their encoding.
-_META_TAG = re.compile(rb"<meta[\s/][^<]*", re.IGNORECASE)
+# A tag ends at the first ">" outside a quoted value, and only a quote right after "=" opens such a value.
+_META_TAG = re.compile(rb"""<meta[\s/](?:[^>=]++|=\s*+(?:"[^"]*+"?|'[^']*+'?|[^\s>]*+))*+""", re.IGNORECASE)
 _META_ENCODING = re.compile(rb"""charset\s*=\s*+["']?\s*+([^\s"'/<>;]+)""", re.IGNORECASE)
 _FIRST_LINE_ENCODING = re.compile(rb"""@charset\s+"([^"]*)"|<\?xml\s[^<>]*?encoding\s*=\s*["']([^"']*)""", re.IGNORECASE)
 
