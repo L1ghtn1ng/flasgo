@@ -21,7 +21,7 @@ from flasgo import (
     session,
 )
 from flasgo.exceptions import HTTPException
-from flasgo.ratelimit import SHARED_SCOPES_KEY, RateLimitRule, SharedScope
+from flasgo.ratelimit import SHARED_SCOPES_KEY, RateLimitRule, SharedScope, network_bucket
 from flasgo.request import Request
 
 
@@ -483,6 +483,7 @@ def test_redis_neighbours_cannot_use_up_the_quota_of_a_client_with_its_own_bucke
         limiter = RedisRateLimiter(store, max_keys=1)
         login = RateLimitRule(3, 60, scope="login")
         short, long = RateLimitRule(3, 10, scope="short"), RateLimitRule(3, 60, scope="short")
+        api, search = RateLimitRule(3, 60, scope="api"), RateLimitRule(3, 5, scope="api")
         clock, start = store.key("clock"), int(time.time()) + 3600  # In the future, so that no key expires during the test.
         evaluate = store.evaluate
 
@@ -493,7 +494,10 @@ def test_redis_neighbours_cannot_use_up_the_quota_of_a_client_with_its_own_bucke
 
         async def check(second: int, client: str, rule: RateLimitRule = login) -> tuple[bool, int]:
             await evaluate("return redis.call('SET', KEYS[1], ARGV[1], 'EX', 60)", [clock], [start + second])
-            decision = await limiter.check(rule, request_for(client), endpoint_id="unused")
+            request = request_for(client)
+            if rule in (api, search):
+                request.scope[SHARED_SCOPES_KEY] = {"api": SharedScope(60, 3)}
+            decision = await limiter.check(rule, request, endpoint_id="unused")
             return decision.allowed, decision.remaining
 
         try:
@@ -509,6 +513,19 @@ def test_redis_neighbours_cannot_use_up_the_quota_of_a_client_with_its_own_bucke
             assert await check(211, "203.0.113.1", long) == (True, 1)
             assert [await check(211, "203.0.113.2", long) for _ in range(2)] == [(True, 1), (True, 0)]
             assert await check(211, "203.0.113.1", long) == (True, 0)
+            # Neighbours cannot push out requests that still count for this client either.
+            await check(300, "192.0.2.1", api)  # Fills the scope for a minute.
+            assert [await check(second, "198.51.100.1", api) for second in (355, 356)] == [(True, 2), (True, 1)]
+            assert await check(361, "198.51.100.1", api) == (True, 0)  # Has its own bucket now.
+            answers = [await check(362, "198.51.100.2", search) for _ in range(4)]
+            assert answers == [(True, 2), (True, 1), (True, 0), (False, 0)]
+            assert await check(363, "198.51.100.1", api) == (False, 0)
+            assert await check(415, "198.51.100.1", api) == (True, 0)
+            # The network keeps no more than its quota again, once the requests that it handed over have expired.
+            for second in range(420, 480, 6):
+                assert [await check(second, "198.51.100.2", search) for _ in range(3)] == [(True, 2), (True, 1), (True, 0)]
+            assert await store.client.zcard(limiter._bucket_key(network_bucket(("api", "198.51.100.2")))) in {0, 3}
+            assert await store.client.zcard(limiter._bucket_key(("api", "198.51.100.2"))) in {0, 3}
         finally:
             await store.aclose()
 

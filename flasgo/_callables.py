@@ -11,6 +11,7 @@ from types import FunctionType, WrapperDescriptorType
 from typing import Any
 
 _POLICY_CLASSES = "__flasgo_policy_classes__"
+_MAX_CALLABLES = 1000  # Python itself gives up on the signature of a function with about as many wrappers.
 
 
 def underlying_callables(endpoint: object, *, owners: bool = True) -> Iterator[object]:
@@ -19,19 +20,32 @@ def underlying_callables(endpoint: object, *, owners: bool = True) -> Iterator[o
     Security decorators record their policy on the function they decorate, but the routed object may be a bound method,
     a ``functools.partial``, an instance whose class or ``__call__`` is decorated, or a ``functools.wraps`` wrapper around it.
     ``owners`` tells whether a policy on a class also counts for each of its methods.
+
+    Raises:
+        TypeError: If there are too many to look at, because a policy on one of the others would be ignored.
     """
     if type(endpoint) is FunctionType and "__wrapped__" not in endpoint.__dict__ and "__partialmethod__" not in endpoint.__dict__:
         yield endpoint  # The usual case, looked up several times per request.
         return
-    found: list[object] = []  # Also keeps temporary objects alive, so their ids stay unique.
+    found: dict[int, object] = {}  # Also keeps temporary objects alive, so their ids stay unique.
     pending = [endpoint]
-    while pending and len(found) < 64:
+    while pending:
         current = pending.pop()
-        if any(current is item for item in found):
+        if id(current) in found:
             continue
-        found.append(current)
+        if len(found) >= _MAX_CALLABLES:
+            raise _too_many(endpoint)
+        found[id(current)] = current
         yield current
         pending.extend(reversed(_next_callables(current, owners)))
+
+
+def _too_many(endpoint: object) -> TypeError:
+    name = getattr(endpoint, "__qualname__", None)
+    return TypeError(
+        f"{name if isinstance(name, str) else type(endpoint).__qualname__!r} wraps more than {_MAX_CALLABLES} callables, so Flasgo cannot "
+        "tell whether authorize() or Depends() applies to it. Use fewer decorators."
+    )
 
 
 def _next_callables(endpoint: object, owners: bool) -> list[object]:
@@ -210,7 +224,9 @@ def signature_path(endpoint: object) -> list[object]:
     returns nothing, which would silently drop markers such as ``Depends()``.
     """
     path: list[object] = []
-    while not any(endpoint is item for item in path) and len(path) < 64:
+    while not any(endpoint is item for item in path):
+        if len(path) >= _MAX_CALLABLES:
+            raise _too_many(path[0])
         path.append(endpoint)
         wrapped = getattr(endpoint, "__wrapped__", None)
         if inspect.ismethod(endpoint):
@@ -273,7 +289,7 @@ def _generated_for(cls: type, name: str) -> type | None:
 
 def _innermost(function: object) -> object:
     """Return the function behind wrappers and ``functools.partialmethod``."""
-    for _ in range(64):
+    for _ in range(_MAX_CALLABLES):
         wrapped = getattr(function, "__wrapped__", None) or getattr(getattr(function, "__partialmethod__", None), "func", None)
         if wrapped is None:
             break
@@ -306,7 +322,7 @@ def bound_arguments(endpoint: object) -> list[BoundArguments]:
     """Return what every partial in and around ``endpoint`` supplies, outermost first."""
     found: list[BoundArguments] = []
     current: object | None = endpoint
-    for depth in range(64):
+    for depth in range(_MAX_CALLABLES):
         path = signature_path(current)
         for item in path:
             bound = getattr(item, "__partialmethod__", item)
@@ -322,7 +338,7 @@ def annotated_declarations(endpoint: object) -> list[object]:
     """Return all functions and classes that may annotate the parameters of ``endpoint``, outermost first."""
     found: list[object] = []
     current: object | None = endpoint
-    while current is not None and len(found) < 64:
+    while current is not None and len(found) < _MAX_CALLABLES:
         path = signature_path(current)
         # The class of a constructor may annotate parameters that the constructor itself does not.
         for item in (path[-1], *path[:-1]):
@@ -363,7 +379,7 @@ def _other_constructors(cls: object, known: object) -> list[object]:
 
 def wrapped_function(function: object) -> Any:
     """Return the next function that ``function`` wraps, looking through callable objects, methods, and partials."""
-    for _ in range(64):
+    for _ in range(_MAX_CALLABLES):
         if isinstance(function, functools.partial):
             function = function.func
         elif inspect.ismethod(function):
@@ -386,7 +402,9 @@ def wrapped_functions(endpoint: object) -> Iterator[object]:
     """Yield the functions that ``endpoint`` wraps through ``functools.wraps``, outermost first."""
     seen = [endpoint]
     inner = getattr(endpoint, "__wrapped__", None)
-    while inner is not None and not any(inner is item for item in seen) and len(seen) < 64:
+    while inner is not None and not any(inner is item for item in seen):
+        if len(seen) >= _MAX_CALLABLES:
+            raise _too_many(endpoint)
         yield inner
         seen.append(inner)
         inner = getattr(inner, "__wrapped__", None)

@@ -164,8 +164,10 @@ metrics are enabled, they still increment `http_rejections` and record the HTTP 
 upgrades are rejected before OpenTelemetry tracing, routing, or session storage. The built-in runner is intended for
 local development; configure a production ASGI process explicitly for deployment.
 
-`float("inf")` turns one of these limits off, and so it does for the `WEBSOCKET_MAX_*`, `SECURITY_FAILURE_*`, and
-`SSRF_RESOLUTION_TIMEOUT_SECONDS` settings. All other numbers must be finite.
+`float("inf")` turns one of these limits off, and so it does for the `WEBSOCKET_MAX_*`, `SECURITY_FAILURE_RATE_LIMIT`, and
+`SSRF_RESOLUTION_TIMEOUT_SECONDS` settings. `SECURITY_FAILURE_WINDOW_SECONDS=float("inf")` does the opposite: failures never
+expire, so a client that reaches the limit stays blocked until the application restarts. To turn that limit off, set
+`SECURITY_FAILURE_RATE_LIMIT=0`. All other numbers must be finite.
 
 ## Errors and logs
 
@@ -240,8 +242,9 @@ WebSocket routes use the same path converters, authorization decorators, and `@a
 routes. Flasgo checks the `Host` and exact `Origin` before acceptance (`WEBSOCKET_ENFORCE_ORIGIN`), rejects missing
 origins by default, limits messages to 64 KiB (`WEBSOCKET_MAX_MESSAGE_BYTES`) and 120 messages per minute per
 connection (`WEBSOCKET_MAX_MESSAGES_PER_MINUTE`), and never writes modified sessions back through a
-WebSocket handshake. A client that does not read a message within 20 seconds (`WEBSOCKET_SEND_TIMEOUT_SECONDS`) counts as
-disconnected, so it cannot hold up a broadcast for longer; `float("inf")` lifts that limit. Host, Origin, and default per-IP route limits are enforced before session storage or an
+WebSocket handshake. If the server cannot take a message within 20 seconds (`WEBSOCKET_SEND_TIMEOUT_SECONDS`), the client counts
+as disconnected, so it cannot hold up a broadcast for longer; `float("inf")` lifts that limit. Usually this means that the client
+does not read and the buffers are full: a message that was sent has not necessarily been read. Host, Origin, and default per-IP route limits are enforced before session storage or an
 authentication backend is accessed.
 
 `before_request` and `after_request` hooks do not run for WebSockets, so a login check in a hook does not protect them. Use
@@ -554,8 +557,8 @@ Some routes are rejected with `TypeError` when they are registered:
 each endpoint that uses it must require the same permissions with the same backend, itself or through its blueprint. Permission
 objects are the same if they have the same type and values. If Flasgo cannot tell, use one object in both places.
 Otherwise the application does not start, and `flasgo check` names the route. Move `authorize()` to the endpoint, or raise
-`abort(403)` in the dependency. For the same reason, `authorize()` on a `before_request` hook stops the application from
-starting. To protect a group of routes, use `Blueprint(permissions=[...])`.
+`abort(403)` in the dependency. For the same reason, `authorize()` on a hook, error handler, authentication backend, or permission
+function stops the application from starting. To protect a group of routes, use `Blueprint(permissions=[...])`.
 
 A keyword argument that `functools.partial` binds, as in `Depends(partial(require_role, role="admin"))`, is fixed: clients
 cannot set it, even if the parameter is marked with `Query()` or `Header()`. A `Depends()` on such a parameter still runs, and its

@@ -1,8 +1,10 @@
 import asyncio
+import codecs
 import mimetypes
 import os
 from dataclasses import dataclass
 from email.utils import formatdate
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from stat import S_ISREG
 from typing import BinaryIO, cast, override
@@ -14,6 +16,7 @@ from .response import Response
 from .types import Send
 
 _STREAM_CHUNK_SIZE = 64 * 1024
+_ENCODING_SAMPLE_SIZE = 1024 * 1024
 
 
 def _open_static_file(path: Path) -> BinaryIO:
@@ -156,7 +159,10 @@ async def build_static_response(
 ) -> Response:
     """Serve one file from ``directory``, resolving and stat-ing it off the event loop."""
     relative = _normalize_static_path(filename)
-    resolved, stat = await asyncio.to_thread(_locate_static_file, directory, relative)
+    # Guess from the requested name: a symlink target such as ``app.js.3f2a`` has no useful suffix.
+    content_type, encoding = mimetypes.guess_file_type(relative.name)
+    is_text = content_type is not None and content_type.startswith("text/") and encoding is None
+    resolved, stat, is_utf8 = await asyncio.to_thread(_locate_static_file, directory, relative, is_text)
     etag = _etag(stat)
     last_modified = _http_date(stat.st_mtime)
     cache_control = f"public, max-age={directory.cache_max_age}"
@@ -168,14 +174,12 @@ async def build_static_response(
             allow_public_cache=True,
         )
 
-    # Guess from the requested name: a symlink target such as ``app.js.3f2a`` has no useful suffix.
-    content_type, encoding = mimetypes.guess_file_type(relative.name)
     if encoding is not None and (encoding not in _TRANSPARENT_ENCODINGS or content_type in {None, "application/x-tar"}):
         # e.g. ``.tar.gz`` or ``.xz``: sending Content-Encoding would make browsers decode (or fail to decode) the
         # download, so serve the archive itself.
         content_type, encoding = _ARCHIVE_CONTENT_TYPES.get(encoding, "application/octet-stream"), None
-    if content_type is not None and content_type.startswith("text/"):
-        content_type += "; charset=utf-8"  # Without it, browsers fall back to an older encoding.
+    if is_utf8:
+        content_type = f"{content_type}; charset=utf-8"  # Without it, browsers fall back to an older encoding.
     headers = {"cache-control": cache_control, "etag": etag, "last-modified": last_modified}
     if encoding:
         headers["content-encoding"] = encoding
@@ -187,8 +191,8 @@ async def build_static_response(
     )
 
 
-def _locate_static_file(directory: StaticDirectory, relative: PurePosixPath) -> tuple[Path, os.stat_result]:
-    """Resolve a contained regular file. Blocking; run it in a worker thread."""
+def _locate_static_file(directory: StaticDirectory, relative: PurePosixPath, is_text: bool) -> tuple[Path, os.stat_result, bool]:
+    """Resolve a contained regular file, and tell whether it is UTF-8 text. Blocking; run it in a worker thread."""
     try:
         resolved = directory.root.joinpath(*relative.parts).resolve(strict=True)
         resolved.relative_to(directory.root)
@@ -197,7 +201,29 @@ def _locate_static_file(directory: StaticDirectory, relative: PurePosixPath) -> 
         raise HTTPException(404, "Not Found") from None
     if not S_ISREG(stat.st_mode):
         raise HTTPException(404, "Not Found")
-    return resolved, stat
+    try:
+        is_utf8 = is_text and _is_utf8(resolved, stat.st_mtime_ns, stat.st_size)
+    except OSError:  # Sending it will fail as well, and report why.
+        is_utf8 = False
+    return resolved, stat, is_utf8
+
+
+@lru_cache(maxsize=4096)
+def _is_utf8(path: Path, modified: int, size: int) -> bool:
+    """Return whether a text file is certainly UTF-8. ``modified`` and ``size`` identify its version in the cache.
+
+    The header has priority over what the file itself declares, such as ``<meta charset="windows-1252">``.
+    """
+    with path.open("rb") as file:
+        sample = file.read(_ENCODING_SAMPLE_SIZE)
+    if b"\x1b" in sample or b"\0" in sample:
+        return False  # Bytes of ISO-2022-JP or UTF-16, which are valid UTF-8 too.
+    try:
+        text = codecs.getincrementaldecoder("utf-8")().decode(sample, final=size <= len(sample))
+    except UnicodeDecodeError:
+        return False
+    # Another encoding may only show later in a long file that starts with plain ASCII.
+    return size <= len(sample) or not text.isascii()
 
 
 def _etag_matches(if_none_match: str | None, etag: str) -> bool:

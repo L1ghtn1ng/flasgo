@@ -45,6 +45,8 @@
   enforced too. All of these were silently ignored before.
 - Rate limits and failure throttling count an IPv6 client by its /64 network, and IPv4 addresses embedded in IPv6 as
   IPv4. `max_keys` of `RateLimiter` and `RedisRateLimiter` now applies to each scope instead of to all of them together.
+  While processes with 0.12 and this version share a Redis database, and for one window after that, they do not see everything
+  that the other one counted: an IPv6 client can get up to twice its quota, and `max_keys` is counted separately.
 - Request JSON containing an unpaired surrogate, such as `"\ud800"`, is rejected with `400` (close code `1007` on a
   WebSocket).
 - Request JSON with a number out of range, such as `1e999`, or nested more than 128 levels deep is rejected with `400` too.
@@ -53,6 +55,7 @@
   `NDJSONResponse` use the same limits as `response_model`, and send items longer than `max_chunk_bytes` in several chunks
   instead of ending the stream.
 - Keyword arguments bound with `functools.partial` can no longer be set by the client, on endpoints as well as dependencies.
+  Only a parameter in the route's own path still takes precedence over one bound on the endpoint.
 - `authorize()` and `ratelimit()` raise `TypeError` on objects that cannot be called, such as a `property`. `authorize()` also
   does so for a permission that does not accept `(request, user)`, which includes `@app.authorize` without parentheses.
 - Requests with several `Authorization` headers are not authenticated by `bearer_token_backend()` and `jwt_backend()`.
@@ -79,9 +82,9 @@
   cookie to the next.
 - Synchronous template rendering with `enable_async=True` now works inside plain `def` handlers, which previously
   returned HTTP 500.
-- A WebSocket client that does not read a message within 20 seconds counts as disconnected: the send raises
-  `WebSocketDisconnect`, and so does a handler that is waiting for that client. Raise `WEBSOCKET_SEND_TIMEOUT_SECONDS` if you
-  send large messages over slow connections.
+- If the server cannot take a WebSocket message within 20 seconds, usually because the client does not read and the buffers are
+  full, the client counts as disconnected: the send raises `WebSocketDisconnect`, and so does a handler that is waiting for that
+  client. Raise `WEBSOCKET_SEND_TIMEOUT_SECONDS` if you send large messages over slow connections.
 - After Ctrl+C the development server waits at most 3 seconds for open requests, such as event streams, and then runs the
   application's shutdown code. SIGTERM still waits for all requests.
 - Security and error logs name the route instead of the path, which can contain a secret such as a password reset token.
@@ -96,7 +99,8 @@
     the same backend. Startup fails with a message that names the dependency and the route. Without a startup event, every
     request fails. `flasgo check` reports it too. Apply `authorize()` to the endpoint instead.
   - `authorize()` on a `before_request` hook, which looks as if it protects the whole application. It fails in the same way.
-    Authorize the endpoints, or register them on a `Blueprint` with `permissions=[...]`.
+    Authorize the endpoints, or register them on a `Blueprint` with `permissions=[...]`. The same goes for `after_request` hooks,
+    error handlers, authentication backends, and permission functions.
   - `Blueprint(backend=...)` with a route that has no permission. `register_blueprint()` raises `ValueError`. Add
     `permissions=[IsAuthenticated()]`, authorize the route, or register it with `public=True`. A nested blueprint needs
     `backend=...` next to its `permissions`, because it does not take over the backend of its parent.
@@ -124,7 +128,8 @@
 - If several applications share a `JinjaTemplates` object, `url_for` in a template builds the URLs of the application that handles
   the request or renders the template. `Flasgo(templates=...)` adds `url_for` to templates that have none.
 - Routes with `{braces}`, and routes added to a blueprint that is already registered, cause a `RuntimeWarning`.
-- Static text files are sent with `charset=utf-8`.
+- Static text files that are UTF-8 are sent with `charset=utf-8`. Browsers still detect other encodings themselves, for example
+  from `<meta charset="windows-1252">`. Compressed files, and long ones that start with a MiB of plain ASCII, get no charset either.
 - Several routes for one path can share a name, so `url_for("login")` works with separate `GET` and `POST` routes.
 - `abort()` before `accept()` refuses a WebSocket with that status. It was logged as an error and sent as `500`.
 - Response headers in the test client are case-insensitive.

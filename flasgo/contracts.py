@@ -412,7 +412,7 @@ def _project_value(model: object, value: object, budget: ValidationBudget, depth
             except ResponseValidationError:
                 pass
         raise ResponseValidationError
-    if origin in {list, tuple, set, frozenset} or model in {list, tuple, set, frozenset}:
+    if (model if origin is None else origin) in {list, tuple, set, frozenset}:  # A model with arguments may be unhashable.
         if not isinstance(value, _SEQUENCES):
             raise ResponseValidationError
         if origin is tuple and args and args[-1] is not Ellipsis:

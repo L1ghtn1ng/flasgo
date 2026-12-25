@@ -1074,7 +1074,7 @@ _PARTIAL_MODEL_HINTS: weakref.WeakKeyDictionary[type[Any], tuple[float, dict[str
 def _model_hints(model: type[Any], *, keep_partial: bool = True) -> dict[str, object]:
     """Resolve a model's field annotations, caching complete resolutions per class.
 
-    ``keep_partial`` tells whether to keep an incomplete resolution for a moment, too.
+    ``keep_partial`` tells whether to keep an incomplete resolution for a moment, too, or to use one that was kept.
 
     One unresolvable annotation (for example a name imported only under ``TYPE_CHECKING``) must not discard the
     others, so fall back to ``FORWARDREF`` and leave only that field as a ``ForwardRef``.
@@ -1083,7 +1083,7 @@ def _model_hints(model: type[Any], *, keep_partial: bool = True) -> dict[str, ob
     if cached is not None:
         return cached
     expiry, partial_hints = _PARTIAL_MODEL_HINTS.get(model, (0.0, {}))
-    if time.monotonic() < expiry:
+    if keep_partial and time.monotonic() < expiry:
         return partial_hints
     try:
         hints = get_type_hints(model, include_extras=True)

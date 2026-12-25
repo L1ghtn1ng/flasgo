@@ -13,7 +13,7 @@ import time
 import warnings
 import weakref
 from annotationlib import Format
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -655,7 +655,7 @@ class Flasgo(RouteDecorators):
                 await self._close_request_dependencies(req, dependencies, exc)
                 answered_before = was_answered(exc)
                 response = await self._handle_error(req, exc)
-                if isinstance(exc, HTTPException):
+                if isinstance(exc, HTTPException) and self._find_error_handler(exc) is None:
                     release_traceback(exc)
                 else:
                     answered = exc
@@ -770,6 +770,7 @@ class Flasgo(RouteDecorators):
             finally:
                 if answered is not None:  # Its handler and a background task may have reported it.
                     release_reused_traceback(answered, reused=answered_before)
+                    answered = None  # Its traceback refers to this function, so it would stay until the next garbage collection.
                 thread.close()
                 for observation in req.scope.get("flasgo.background_tasks", {}).values():
                     observation.close()
@@ -1297,6 +1298,7 @@ class Flasgo(RouteDecorators):
         """
         reject_dependencies(fn, "after_request hook")
         self._after.append(fn)
+        self._auth_placement_checked = -1
         return fn
 
     def errorhandler[E: Exception, R](self, error_type: type[E]) -> Callable[[Callable[[Request, E], R]], Callable[[Request, E], R]]:
@@ -1309,6 +1311,7 @@ class Flasgo(RouteDecorators):
         def decorator(fn: Callable[[Request, E], R]) -> Callable[[Request, E], R]:
             reject_dependencies(fn, "error handler")
             self._error_handlers[error_type] = cast(ErrorHandler, fn)
+            self._auth_placement_checked = -1
             return fn
 
         return decorator
@@ -1327,6 +1330,7 @@ class Flasgo(RouteDecorators):
         scheme = auth_backend_openapi_scheme(backend) if openapi_scheme is None else openapi_scheme
         validated_scheme = None if scheme is None else validate_openapi_security_scheme(normalized, scheme)
         self._auth_backends[normalized] = backend
+        self._auth_placement_checked = -1
         if validated_scheme is None:
             self._auth_backend_schemes.pop(normalized, None)
         else:
@@ -1388,10 +1392,19 @@ class Flasgo(RouteDecorators):
         except TypeError:
             return None
 
-    def _misplaced_auth(self) -> list[str]:
-        """Describe each use of ``authorize()`` that checks nothing: on a hook, on a dependency, or with another application.
+    def _callbacks(self) -> Iterator[tuple[str, object]]:
+        """Yield the functions that Flasgo calls without checking authorization, each with its kind."""
+        yield from (("before_request hook", hook) for hook in self._before)
+        yield from (("after_request hook", hook) for hook in self._after)
+        yield from (("error handler", handler) for handler in self._error_handlers.values())
+        yield from (("auth backend", backend) for backend in self._auth_backends.values())
+        for permission in {id(item): item for auth in self._route_auth.values() for item in auth.permissions}.values():
+            yield "permission", getattr(permission, "has_permission", permission)
 
-        Hooks and dependencies are called like any function. A dependency is fine if the route itself requires the same. If one
+    def _misplaced_auth(self) -> list[str]:
+        """Describe each use of ``authorize()`` that checks nothing: on a callback, on a dependency, or with another application.
+
+        Callbacks and dependencies are called like any function. A dependency is fine if the route itself requires the same. If one
         is a method, authorization of its class is for the endpoints in that class.
         """
 
@@ -1403,13 +1416,13 @@ class Flasgo(RouteDecorators):
             return [item for item in found if item[0] is self] or found
 
         problems: list[str] = []
-        for hook in self._before:
+        for kind, callback in self._callbacks():
             # A wrapper with a route of its own is an endpoint, and its authorization works there.
-            outer = [auth for wrapper, auth in self._outer_auth(hook, public=False) if wrapper not in self._served]
-            if any(not _requires_all_of(None, auth) for auth in (*(auth for _app, auth in declared_on(hook)), *outer)):
-                name = getattr(hook, "__qualname__", type(hook).__qualname__)
+            outer = [auth for wrapper, auth in self._outer_auth(callback, public=False) if wrapper not in self._served]
+            if any(not _requires_all_of(None, auth) for auth in (*(auth for _app, auth in declared_on(callback)), *outer)):
+                name = getattr(callback, "__qualname__", type(callback).__qualname__)
                 problems.append(
-                    f"authorize() on the before_request hook {name!r} protects nothing, because hooks run without it. Authorize the "
+                    f"authorize() on the {kind} {name!r} protects nothing, because Flasgo calls it without checking that. Authorize the "
                     "endpoints, or register them on a Blueprint with permissions=[...]."
                 )
         for route in self._routes:
@@ -1487,8 +1500,8 @@ class Flasgo(RouteDecorators):
         A decorator without ``functools.wraps`` between ``authorize()`` and the route is the usual reason.
         """
         reached: set[object] = set()
-        for hook in self._before:
-            reached.update(table_key(item) for item in underlying_callables(hook))
+        for _kind, callback in self._callbacks():
+            reached.update(table_key(item) for item in underlying_callables(callback))
         for route in (*self._routes, *self._websocket_routes):
             endpoints = [route.endpoint]
             if isinstance(route, Route):

@@ -200,6 +200,7 @@ class RequestThread:
                 self._calls.put(partial(_execute, work, calls))
                 return await wait_for_future(work, cancellable=cancellable)
             finally:
+                del work  # If the call failed, the traceback of its exception refers to this frame.
                 if snapshots:
                     self._update_caller(*snapshots)
                 # Runs only if the request really waits for the event loop before its next sync call.
@@ -334,7 +335,10 @@ async def wait_for_future[T](work: Future[T], *, cancellable: bool) -> T:
         raise cancelled
     # Read the result here: ``asyncio.wrap_future`` would turn a ``concurrent.futures.CancelledError`` raised by
     # application code into a cancellation of the request.
-    return work.result()
+    try:
+        return work.result()
+    finally:
+        del work  # The traceback of an exception refers to this frame.
 
 
 def _serve(calls: _Calls, idle: list[_Calls], lock: threading.Lock) -> None:

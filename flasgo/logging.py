@@ -2,6 +2,7 @@ import json
 import logging
 import re
 from datetime import UTC, datetime
+from itertools import chain
 from typing import Any, TextIO, override
 
 from ._otel import current_trace_ids
@@ -126,7 +127,7 @@ def release_traceback(exc: BaseException, *, chain: bool = True) -> None:
 
 def was_answered(exc: BaseException) -> bool:
     """Return whether an exception object was raised for an earlier request too, and hide the mark from the application."""
-    return exc.__dict__.pop(_ANSWERED, False)
+    return exc.__dict__.pop(_ANSWERED, None) is not None
 
 
 def release_reused_traceback(exc: BaseException, *, reused: bool) -> None:
@@ -135,28 +136,45 @@ def release_reused_traceback(exc: BaseException, *, reused: bool) -> None:
         release_traceback(exc)
     else:
         _release_reused_causes(exc)
-    exc.__dict__[_ANSWERED] = True
+    _mark_answered(exc)
+
+
+def _mark_answered(exc: BaseException) -> None:
+    """Remember how many frames an exception has. If there are more the next time, it was raised again."""
+    exc.__dict__[_ANSWERED] = _frame_count(exc)
+
+
+def _frame_count(exc: BaseException) -> int:
+    count, current = 0, exc.__traceback__
+    while current is not None:
+        count, current = count + 1, current.tb_next
+    return count
 
 
 def _release_reused_causes(exc: BaseException) -> None:
     for item in _causes(exc):
-        if _ANSWERED in item.__dict__:
+        known = item.__dict__.get(_ANSWERED)
+        # An application may also keep one exception and only name it as the cause of others. That adds no frames.
+        if known is not None and _frame_count(item) > known:
             BaseException.with_traceback(item, None)
-        item.__dict__[_ANSWERED] = True
+        _mark_answered(item)
 
 
 def _causes(exc: BaseException) -> list[BaseException]:
-    """Return the exceptions that a log entry about ``exc`` shows as well."""
-    found: list[BaseException] = []
+    """Return the exceptions that a log entry about ``exc`` shows as well, up to a limit: a group can have any number."""
+    found: dict[int, BaseException] = {}
     pending = [exc]
-    while pending and len(found) < 64:
+    while pending:
         current = pending.pop()
         members = current.exceptions if isinstance(current, BaseExceptionGroup) else ()
-        for item in (current.__cause__, current.__context__, *members):
-            if item is not None and item is not exc and not any(item is other for other in found):
-                found.append(item)
-                pending.append(item)
-    return found
+        for item in chain((current.__cause__, current.__context__), members):
+            if item is None or item is exc or id(item) in found:
+                continue
+            found[id(item)] = item
+            if len(found) == 64:
+                return list(found.values())
+            pending.append(item)
+    return list(found.values())
 
 
 def log_event(

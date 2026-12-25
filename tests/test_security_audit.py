@@ -60,7 +60,7 @@ from flasgo._callables import _stand_ins
 from flasgo._clients import client_key, wider_client_key
 from flasgo._request import _sanitize_filename
 from flasgo.logging import configure_logging
-from flasgo.ratelimit import RateLimiter, RateLimitRule
+from flasgo.ratelimit import SHARED_SCOPES_KEY, RateLimiter, RateLimitRule, SharedScope
 from flasgo.security import SecurityConfig, SecurityFailureThrottle
 from flasgo.streaming import _json_payload
 from flasgo.validation import RequestValidationError, ValidationBudget, validate_value
@@ -2031,6 +2031,35 @@ def test_neighbours_cannot_use_up_the_quota_of_a_client_with_its_own_bucket(monk
         assert await check("203.0.113.1", "short") == (True, 1)
         assert [await check("203.0.113.2", "short") for _ in range(2)] == [(True, 1), (True, 0)]
         assert await check("203.0.113.1", "short") == (True, 0)
+
+    asyncio.run(main())
+
+
+def test_neighbours_cannot_push_out_requests_that_still_count_for_a_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    monkeypatch.setattr("flasgo.ratelimit.time.monotonic", lambda: now)
+    limiter = RateLimiter(max_keys=1)
+    login, search = RateLimitRule(3, 60, scope="api"), RateLimitRule(3, 5, scope="api")
+
+    async def check(second: float, client: str, rule: RateLimitRule = login) -> tuple[bool, int]:
+        nonlocal now
+        now = second
+        request = _request(client)
+        request.scope[SHARED_SCOPES_KEY] = {"api": SharedScope(60, 3)}
+        decision = await limiter.check(rule, request, endpoint_id="unused")
+        return decision.allowed, decision.remaining
+
+    async def main() -> None:
+        await check(0, "192.0.2.1")  # Fills the scope for a minute.
+        assert [await check(second, "198.51.100.1") for second in (55, 56)] == [(True, 2), (True, 1)]
+        assert await check(61, "198.51.100.1") == (True, 0)  # Has its own bucket now.
+        assert [await check(62, "198.51.100.2", search) for _ in range(4)] == [(True, 2), (True, 1), (True, 0), (False, 0)]
+        assert await check(63, "198.51.100.1") == (False, 0)
+        assert await check(115.5, "198.51.100.1") == (True, 0)
+        # The network keeps no more than its quota again, once the requests that it handed over have expired.
+        for second in range(120, 180, 6):
+            assert [await check(second, "198.51.100.2", search) for _ in range(3)] == [(True, 2), (True, 1), (True, 0)]
+        assert {len(times) for times in limiter._buckets.values()} <= {1, 2, 3}
 
     asyncio.run(main())
 

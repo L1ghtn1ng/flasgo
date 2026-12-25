@@ -375,7 +375,7 @@ def test_request_cookies_read_every_cookie_header_first_value_wins() -> None:
         ("data.tar.bz2", "application/x-bzip2", None),
         ("data.xz", "application/x-xz", None),
         ("logo.svgz", "image/svg+xml", "gzip"),
-        ("site.css.gz", "text/css; charset=utf-8", "gzip"),
+        ("site.css.gz", "text/css", "gzip"),
     ],
 )
 def test_static_archives_are_not_served_with_content_encoding(

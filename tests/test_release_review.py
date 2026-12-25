@@ -3,6 +3,7 @@
 import asyncio
 import errno
 import functools
+import gc
 import inspect
 import io
 import json
@@ -11,6 +12,7 @@ import socket
 import sqlite3
 import sys
 import threading
+import time
 import traceback
 import types
 import weakref
@@ -48,11 +50,13 @@ from flasgo import (
     request,
     session,
 )
+from flasgo._callables import signature_path, underlying_callables, wrapped_functions
 from flasgo.auth import Permission, is_same_permission
-from flasgo.logging import configure_logging
+from flasgo.logging import configure_logging, release_traceback
 from flasgo.policy import policy_snapshot
 from flasgo.security import SecurityConfig
 from flasgo.server import run_dev_server
+from flasgo.validation import _model_hints
 
 
 def _app(**settings: Any) -> Flasgo:
@@ -1842,3 +1846,387 @@ def test_sqlite_connection_of_a_sync_dependency(asynchronous: bool, same_thread:
 
     app.get("/")(async_view if asynchronous else sync_view)
     assert app.test_client().get("/").status_code == (500 if asynchronous and same_thread else 200)
+
+
+# --- The review of the pull request ---
+
+
+class _CallableDecorator:
+    def __init__(self, function: Callable[..., Any]) -> None:
+        functools.update_wrapper(self, function)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return cast(Any, self).__wrapped__(*args, **kwargs)
+
+
+def _stacked(function: Callable[..., Any], count: int, *, objects: bool) -> Callable[..., Any]:
+    for _ in range(count):
+        if objects:
+            function = _CallableDecorator(function)
+        else:
+            inner = function
+            function = functools.wraps(inner)(lambda *args, _inner=inner, **kwargs: _inner(*args, **kwargs))
+            cast(Any, function).__signature__ = inspect.signature(inner)
+    return function
+
+
+@pytest.mark.parametrize("objects", [False, True])
+def test_authorization_below_many_decorators_is_enforced(objects: bool) -> None:
+    app = _app()
+    app.get("/")(_stacked(app.authorize(HasScope("admin"), backend="bearer")(lambda: "secret"), 100, objects=objects))
+    assert _statuses(app) == [401, 403, 200]
+
+
+@pytest.mark.parametrize("objects", [False, True])
+def test_dependencies_below_many_decorators_run(objects: bool) -> None:
+    app = _app()
+
+    def view(user: Annotated[str, Depends(lambda: "from the dependency")]) -> str:
+        return user
+
+    function: Callable[..., Any] = view
+    for _ in range(100):
+        function = _CallableDecorator(function) if objects else _wrap(function)
+    app.get("/")(function)
+    assert app.test_client().get("/?user=from+the+client").text == "from the dependency"
+
+
+def _wrap(function: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(function)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return function(*args, **kwargs)
+
+    return wrapper
+
+
+@pytest.mark.parametrize("objects", [False, True])
+def test_an_endpoint_with_too_many_decorators_is_refused(objects: bool) -> None:
+    app = _app()
+    view = _stacked(app.authorize(HasScope("admin"), backend="bearer")(lambda: "secret"), 1100, objects=False)
+    if objects:
+        view = _CallableDecorator(view)
+    with pytest.raises(TypeError, match=r"lambda.* wraps more than 1000 callables"):
+        app.get("/")(view)
+    assert app.test_client().get("/").status_code == 404
+
+
+@pytest.mark.parametrize("search", [underlying_callables, signature_path, wrapped_functions])
+def test_no_search_for_a_policy_stops_early(search: Callable[[object], Any]) -> None:
+    function: Callable[..., Any] = _fail
+    for _ in range(900):
+        function = _wrap(function)
+    assert list(search(function))[-1] is _fail
+    for _ in range(200):
+        function = _wrap(function)
+    with pytest.raises(TypeError, match="more than 1000 callables"):
+        list(search(function))
+
+
+def _register_callback(app: Flasgo, kind: str, callback: Any) -> None:
+    if kind == "after_request hook":
+        app.after_request(callback)
+    elif kind == "error handler":
+        app.errorhandler(ValueError)(callback)
+    elif kind == "auth backend":
+        app.register_auth_backend("other", callback)
+    else:
+        app.get("/private")(app.authorize(callback)(lambda: "private"))
+
+
+_CALLBACKS = ["after_request hook", "error handler", "auth backend", "permission"]
+
+
+@pytest.mark.parametrize("order", ["below", "above", "wrapper", "method", "after_start"])
+@pytest.mark.parametrize("kind", _CALLBACKS)
+def test_authorize_on_a_callback_stops_the_application(kind: str, order: str) -> None:
+    app = _app()
+    admin = app.authorize(HasScope("admin"), backend="bearer")
+
+    def callback(first: Any = None, second: Any = None) -> Any:
+        return None
+
+    class Callbacks:
+        @admin
+        def method(self, first: Any = None, second: Any = None) -> Any:
+            return None
+
+    app.get("/")(lambda: "ok")
+    client = app.test_client()
+    if order in {"below", "wrapper"}:
+        admin(callback)
+        _register_callback(app, kind, callback if order == "below" else _wrap(callback))
+    elif order == "method":
+        _register_callback(app, kind, Callbacks().method)
+    elif order == "above":
+        _register_callback(app, kind, callback)
+        admin(callback)
+    else:
+        admin(callback)
+        assert client.get("/").status_code == 200
+        _register_callback(app, kind, callback)
+    with pytest.raises(TypeError, match=rf"authorize\(\) on the {kind} .* protects nothing"):
+        client.get("/")
+
+
+@pytest.mark.parametrize("kind", _CALLBACKS)
+def test_callbacks_work_beside_authorized_endpoints(kind: str) -> None:
+    app = _app()
+
+    @app.authorize(HasScope("admin"), backend="bearer")
+    class Views:
+        """The authorization is for the endpoints of this class."""
+
+        def callback(self, first: Any = None, second: Any = None) -> Any:
+            return second
+
+        def view(self) -> str:
+            return "secret"
+
+    views = Views()
+    _register_callback(app, kind, views.callback)
+    app.errorhandler(KeyError)(app.authorize(AllowAny())(lambda request, error: ("missing", 404)))
+    app.get("/")(views.view)
+    assert _statuses(app) == [401, 403, 200]
+
+
+class _Role:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _AnyRole:
+    def __init__(self, *names: str) -> None:
+        self.roles = {_Role(name) for name in names}
+
+    def has_permission(self, request: Request, user: User) -> bool:
+        return any(role.name in user.scopes for role in self.roles)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "same"),
+    [
+        (("admin", "admin"), ("admin", "reader"), False),
+        (("admin", "reader"), ("admin", "admin"), False),
+        (("admin", "admin", "reader"), ("admin", "reader", "reader"), False),
+        (("admin", "reader"), ("reader", "admin"), True),
+        (("admin", "admin", "reader"), ("reader", "admin", "admin"), True),
+    ],
+)
+def test_sets_in_permissions_must_match_one_to_one(first: tuple[str, ...], second: tuple[str, ...], same: bool) -> None:
+    assert is_same_permission(_AnyRole(*first), _AnyRole(*second)) is same
+
+
+@pytest.mark.parametrize("model", [dict[str, Annotated[int, {}]], list[Annotated[int, {}]], dict[str, list[Annotated[int, []]]]], ids=str)
+def test_response_models_may_have_unhashable_metadata(model: Any) -> None:
+    app = _app()
+    value: Any = {"a": [1]} if "list[" in str(model)[5:] else [1] if str(model).startswith("list") else {"a": 1}
+    app.get("/", response_model=model)(lambda: value)
+    app.get("/wrong", response_model=model)(lambda: {"a": "text"})
+    client = app.test_client()
+    assert client.get("/").json() == value
+    assert client.get("/wrong").status_code == 500
+
+
+def test_a_model_dependency_is_found_although_its_name_was_missing_a_moment_ago(monkeypatch: pytest.MonkeyPatch) -> None:
+    @dataclass
+    class Order:
+        item: str
+        user: "_DefinedLater"  # ty: ignore[unresolved-reference]  # noqa: F821, UP037
+
+    app = _app()
+    app.post("/")(lambda order: order.item)
+
+    def create(order: Annotated[Order, Body()]) -> str:
+        return order.item
+
+    app.post("/orders")(create)
+    _model_hints(Order)  # Another use of the model, such as its schema, keeps the incomplete result for a moment.
+    monkeypatch.setitem(globals(), "_DefinedLater", Annotated[str, Depends(lambda: "alice")])
+    with pytest.raises(TypeError, match=r"field 'user' of 'Order' uses Depends\(\)"):
+        app.test_client().get("/")
+
+
+@pytest.mark.parametrize("error", [HTTPException(404, "No such item"), None])
+def test_an_answered_http_exception_keeps_its_traceback_for_background_tasks(error: HTTPException | None) -> None:
+    """Also if the application raises the same object again, but then its traceback must not grow with each request."""
+    app = _app()
+    frames: list[int] = []
+
+    def count(error: BaseException) -> None:
+        frames.append(len(traceback.extract_tb(error.__traceback__)))
+
+    @app.errorhandler(HTTPException)
+    def report(request: Request, error: HTTPException) -> Response:
+        count(error)
+        return Response(b"", status_code=error.status_code, background=_background(lambda: count(error)))
+
+    @app.get("/")
+    def item() -> str:
+        raise error or HTTPException(404)
+
+    client = app.test_client()
+    assert [client.get("/").status_code for _ in range(5)] == [404] * 5
+    assert min(frames) > 0
+    assert max(frames) <= 2 * frames[0]
+
+
+class _Rejected(HTTPException):
+    """Unlike its base class, this one can have weak references."""
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("error_type", [_Rejected, _Unavailable])
+def test_an_answered_exception_is_released_without_a_garbage_collection(error_type: type[Exception], asynchronous: bool) -> None:
+    app = _app()
+    raised: list[weakref.ref[BaseException]] = []
+
+    @app.errorhandler(error_type)
+    def report(request: Request, error: BaseException) -> tuple[str, int]:
+        raised.append(weakref.ref(error))
+        return "failed", 400
+
+    def fail() -> str:
+        raise error_type(400)
+
+    async def fail_asynchronously() -> str:
+        return fail()
+
+    app.get("/")(fail_asynchronously if asynchronous else fail)
+    client = app.test_client()
+    gc.collect()
+    gc.disable()
+    try:
+        assert client.get("/").text == "failed"
+        assert raised[0]() is None
+    finally:
+        gc.enable()
+
+
+@pytest.mark.parametrize("handled", [False, True])
+@pytest.mark.parametrize("place", ["request", "background"])
+def test_a_cause_that_is_not_raised_again_keeps_its_traceback(place: str, handled: bool, logs: io.StringIO) -> None:
+    app = _app()
+    try:
+        _fail()
+    except ValueError as error:
+        saved = error
+
+    def fail() -> str:
+        raise RuntimeError("unavailable") from saved
+
+    if handled:
+        app.errorhandler(RuntimeError)(lambda request, error: ("unavailable", 503))
+    app.get("/")(fail if place == "request" else lambda: Response(b"", background=_background(fail)))
+    client = app.test_client()
+    for _ in range(4):
+        client.get("/")
+        assert [frame.name for frame in traceback.extract_tb(saved.__traceback__)][-1:] == ["_fail"]
+
+
+def test_a_large_exception_group_is_released_quickly() -> None:
+    group = ExceptionGroup("batch", [ValueError() for _ in range(200_000)])
+    started = time.perf_counter()
+    release_traceback(group)
+    assert time.perf_counter() - started < 0.1
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_cleanup_of_an_exhausted_event_source_may_take_a_moment(fails: bool) -> None:
+    app = _app()
+    closed: list[str] = []
+
+    class Events:
+        def __init__(self) -> None:
+            self.left = 2
+
+        def __aiter__(self) -> Self:
+            return self
+
+        async def __anext__(self) -> ServerSentEvent:
+            self.left -= 1
+            if self.left < 0:
+                if fails:
+                    raise ValueError("bad value")
+                raise StopAsyncIteration
+            return ServerSentEvent(data=self.left)
+
+        async def aclose(self) -> None:
+            await asyncio.sleep(0.05)
+            closed.append("closed")
+
+    app.get("/")(lambda: EventSourceResponse(Events()))
+    if fails:
+        with pytest.raises(RuntimeError):
+            app.test_client().get("/")
+    else:
+        assert app.test_client().get("/").text == "data: 1\n\ndata: 0\n\n"
+    assert closed == ["closed"]
+
+
+@pytest.mark.parametrize("ended_by", ["timeout", "client"])
+def test_an_exhausted_event_source_cannot_hold_the_stream_open(ended_by: str) -> None:
+    cancelled, closing = asyncio.Event(), asyncio.Event()
+
+    class Events:
+        def __aiter__(self) -> Self:
+            return self
+
+        async def __anext__(self) -> ServerSentEvent:
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            closing.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    async def main() -> None:
+        response = EventSourceResponse(Events(), cleanup_timeout=0.05 if ended_by == "timeout" else 5)
+        sent: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            await (asyncio.Event() if ended_by == "timeout" else closing).wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        response.receive = receive
+        async with asyncio.timeout(2):
+            if ended_by == "timeout":
+                await response.send(send)
+                assert sent[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
+            else:
+                with pytest.raises(ConnectionError):
+                    await response.send(send)
+            await cancelled.wait()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "content_type"),
+    [
+        ("page.html", '<meta charset="utf-8">é'.encode(), "text/html; charset=utf-8"),
+        ("page.html", b"<p>plain</p>", "text/html; charset=utf-8"),
+        ("page.html", '<meta charset="windows-1252">é'.encode("cp1252"), "text/html"),
+        ("page.html", '<meta charset="iso-2022-jp">日本'.encode("iso2022_jp"), "text/html"),
+        ("page.txt", "text".encode("utf-16-le"), "text/plain"),
+        ("page.txt", b"a" * (1024 * 1024 - 1) + "é".encode(), "text/plain"),  # Not certain after one MiB.
+        ("page.txt", "é".encode() + b"a" * 1024 * 1024, "text/plain; charset=utf-8"),
+        ("page.txt", "é".encode() + b"a" * (1024 * 1024 - 3) + "é".encode(), "text/plain; charset=utf-8"),  # Cut in the middle of "é".
+        ("page.txt", b"", "text/plain; charset=utf-8"),
+        ("page.js", b"// caf\xc3", "text/javascript"),
+        ("page.css.gz", b"\x1f\x8b", "text/css"),
+        ("page.json", b"{}", "application/json"),
+    ],
+)
+def test_static_text_is_only_declared_as_utf8_if_it_is(tmp_path: Path, name: str, content: bytes, content_type: str) -> None:
+    (tmp_path / name).write_bytes(content)
+    client = Flasgo(static_folder=tmp_path).test_client()
+    assert client.get(f"/static/{name}").headers["content-type"] == content_type
+    assert client.head(f"/static/{name}").headers["content-type"] == content_type
+    (tmp_path / name).write_bytes(b"\xe9 changed")
+    assert "charset" not in client.get(f"/static/{name}").headers["content-type"]

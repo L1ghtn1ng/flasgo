@@ -3,6 +3,7 @@ import json
 import re
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
@@ -121,7 +122,7 @@ def _is_equal(first: Any, second: Any, depth: int = 0) -> bool:
     if type(first) in {list, tuple, deque}:
         return len(first) == len(second) and all(_is_equal(*items, depth + 1) for items in zip(first, second, strict=True))
     if type(first) in {set, frozenset}:
-        return len(first) == len(second) <= 100 and all(any(_is_equal(item, other, depth + 1) for other in second) for item in first)
+        return len(first) == len(second) <= 100 and _is_same_set(first, second, depth + 1)
     if type(first) is dict:
         return first.keys() == second.keys() and all(_is_equal(value, second[key], depth + 1) for key, value in first.items())
     classes = type(first).__mro__[:-1]
@@ -137,6 +138,17 @@ def _is_equal(first: Any, second: Any, depth: int = 0) -> bool:
     if any(_keeps_state_elsewhere(value) for base in classes for value in base.__dict__.values()):
         return False
     return _is_equal(object.__getstate__(first), object.__getstate__(second), depth + 1)
+
+
+def _is_same_set(first: AbstractSet[Any], second: AbstractSet[Any], depth: int) -> bool:
+    """Match each item with one of its own. Two that are the same must not both stand for one of the others."""
+    left = list(second)
+    for item in first:
+        match = next((index for index, other in enumerate(left) if _is_equal(item, other, depth)), None)
+        if match is None:
+            return False
+        del left[match]
+    return True
 
 
 def _keeps_state_elsewhere(attribute: object) -> bool:

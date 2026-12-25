@@ -489,8 +489,9 @@ class _SourceDriver:
     variables. The source runs only while an item is wanted.
     """
 
-    def __init__(self, source: AsyncIterator[Any]) -> None:
+    def __init__(self, source: AsyncIterator[Any], *, cleanup_timeout: float) -> None:
         self._source = source
+        self._cleanup_timeout = cleanup_timeout
         self._wanted = asyncio.Event()
         self._item: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._task: asyncio.Task[None] | None = None
@@ -512,6 +513,14 @@ class _SourceDriver:
         if self._task is None:
             await _close_source(self._source)
             return
+        if self._ended:
+            # It is only closing the source now, which may take a moment.
+            try:
+                await asyncio.wait({self._task}, timeout=self._cleanup_timeout)
+            except asyncio.CancelledError:
+                self._task.cancel()
+                self._task.add_done_callback(_consume_detached_cleanup_task)
+                raise
         self._task.cancel()
         try:
             await self._task
@@ -610,7 +619,7 @@ class EventSourceResponse(StreamingResponse):
             pending: asyncio.Future[ServerSentEvent] | None = None
             # The driver also closes the source, in the task that ran it.
             self._source = None
-            driver = _SourceDriver(source)
+            driver = _SourceDriver(source, cleanup_timeout=cleanup_timeout)
             try:
                 while True:
                     if pending is None:
