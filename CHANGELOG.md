@@ -238,7 +238,7 @@
 - An `HTTPException` object that an application raises or returns repeatedly no longer keeps data of every request in memory.
 - One IPv6 host or network can no longer fill the rate-limit table and block every other client, or avoid the failure throttle
   by changing its address. When a scope of `RateLimiter` or `RedisRateLimiter` is full, new clients are counted by their /24 or
-  /48 network instead of being refused.
+  /48 network instead of being refused. These requests still count once there is room for the client itself.
 - The failure throttle still limits new clients when its table is full. It stopped limiting them before.
 - Cookie names are trimmed of spaces and tabs only, so a cookie such as `\xa0__Host-session` can no longer pass for
   `__Host-session`.

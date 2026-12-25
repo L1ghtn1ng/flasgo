@@ -448,6 +448,30 @@ def test_redis_counts_new_clients_by_network_when_a_scope_is_full(redis_url: str
     asyncio.run(main())
 
 
+def test_redis_room_for_a_new_bucket_does_not_give_a_client_a_second_quota(redis_url: str) -> None:
+    async def main() -> None:
+        store = RedisStore.from_url(redis_url, namespace="second-quota-" + uuid4().hex)
+        limiter = RedisRateLimiter(store, max_keys=1)
+        short, login = RateLimitRule(5, 0.5, scope="login"), RateLimitRule(3, 60, scope="login")
+
+        async def check(client: str, rule: RateLimitRule = login) -> tuple[bool, int]:
+            decision = await limiter.check(rule, request_for(client), endpoint_id="unused")
+            return decision.allowed, decision.remaining
+
+        try:
+            await check("192.0.2.1", short)  # Fills the scope for half a second.
+            assert [await check("198.51.100.7") for _ in range(2)] == [(True, 2), (True, 1)]
+            await asyncio.sleep(0.6)
+            assert await check("198.51.100.7") == (True, 0)  # Has its own bucket now.
+            denied = await limiter.check(login, request_for("198.51.100.7"), endpoint_id="unused")
+            assert (denied.allowed, denied.remaining) == (False, 0)
+            assert 50 <= denied.retry_after <= 60
+        finally:
+            await store.aclose()
+
+    asyncio.run(main())
+
+
 def test_redis_shared_scope_remembers_requests_for_its_longest_window(redis_url: str) -> None:
     """A short limit must not discard requests that a longer limit in the same scope still counts."""
 

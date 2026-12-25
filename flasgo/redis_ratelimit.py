@@ -12,17 +12,18 @@ local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
 local max_keys = tonumber(ARGV[1])
 local member = ARGV[2]
-local n = #KEYS / 4
--- KEYS holds a registry, bucket, window, and quota key per rule. Each scope has its own registry and capacity.
+local n = #KEYS / 5
+-- KEYS holds a registry, bucket, window, and quota key per rule, then the bucket of the client's network, or the same bucket
+-- again if there is none. Each scope has its own registry and capacity.
 local windows, keep, missing, seen = {}, {}, {}, {}
 for i = 1, n do
-    local registry, key = KEYS[4*i-3], KEYS[4*i-2]
+    local registry, key = KEYS[5*i-4], KEYS[5*i-3]
     -- ARGV holds a limit and window per rule, then the longest window and largest limit sharing the bucket's scope.
-    windows[key] = math.max(windows[key] or 0, tonumber(redis.call('GET', KEYS[4*i-1])) or 0, tonumber(ARGV[4*i+1]))
+    windows[key] = math.max(windows[key] or 0, tonumber(redis.call('GET', KEYS[5*i-2])) or 0, tonumber(ARGV[4*i+1]))
     -- Other processes may know rules with larger quotas. Nothing may be dropped from a bucket that was also written by a
     -- version that does not store quotas. That version leaves the quota with another expiry than the window, or without one.
-    local quota = tonumber(redis.call('GET', KEYS[4*i]))
-    local current = quota and redis.call('PTTL', KEYS[4*i]) == redis.call('PTTL', KEYS[4*i-1])
+    local quota = tonumber(redis.call('GET', KEYS[5*i-1]))
+    local current = quota and redis.call('PTTL', KEYS[5*i-1]) == redis.call('PTTL', KEYS[5*i-2])
     if current or redis.call('EXISTS', key) == 0 then
         keep[key] = math.max(keep[key] or 0, quota or 0, tonumber(ARGV[4*i+2]))
     end
@@ -48,20 +49,36 @@ if wait > 0 then
     -- Also say which rules lack a bucket, so that the caller can count those clients in another way.
     local refused = {}
     for i = 1, n do
-        if full[KEYS[4*i-3]] and not redis.call('ZSCORE', KEYS[4*i-3], KEYS[4*i-2]) then refused[#refused+1] = i end
+        if full[KEYS[5*i-4]] and not redis.call('ZSCORE', KEYS[5*i-4], KEYS[5*i-3]) then refused[#refused+1] = i end
     end
     return {{-1, wait}, refused}
 end
 local results, allowed = {}, true
 for i = 1, n do
-    local key = KEYS[4*i-2]
+    local key, network = KEYS[5*i-3], KEYS[5*i]
     local limit = tonumber(ARGV[4*i-1])
     local window = tonumber(ARGV[4*i])
     redis.call('ZREMRANGEBYSCORE', key, '-inf', now - windows[key])
     local count = redis.call('ZCOUNT', key, '(' .. (now-window), '+inf')
     local first = redis.call('ZRANGEBYSCORE', key, '(' .. (now-window), '+inf', 'WITHSCORES', 'LIMIT', 0, 1)
+    local inherited, before = 0, '+inf'
+    if network ~= key and count < limit then
+        -- Requests counted for the client's network while the scope was full, before the client's own first request. Without
+        -- them, the client would get a second quota as soon as there is room for its own bucket.
+        before = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')[2] or before
+        inherited = redis.call('ZCOUNT', network, '(' .. (now-window), before)
+        if inherited > 0 then
+            first = redis.call('ZRANGEBYSCORE', network, '(' .. (now-window), before, 'WITHSCORES', 'LIMIT', 0, 1)
+        end
+    end
     local reset = math.max(1, math.ceil(((tonumber(first[2]) or now) + window - now) / 1000))
-    if count >= limit then
+    if inherited > 0 and count + inherited >= limit then
+        allowed = false
+        local offset = count + inherited - limit
+        local blocking = redis.call('ZRANGEBYSCORE', network, '(' .. (now-window), before, 'WITHSCORES', 'LIMIT', offset, 1)
+        local retry = math.max(1, math.ceil(((tonumber(blocking[2]) or now) + window - now) / 1000))
+        results[i] = {0, limit, 0, retry, retry}
+    elseif count >= limit then
         allowed = false
         -- A shared scope can hold more entries than this rule's limit, so wait for the entry whose expiry
         -- brings the count back under the limit rather than the oldest one.
@@ -69,12 +86,12 @@ for i = 1, n do
         local retry = math.max(1, math.ceil(((tonumber(blocking[2]) or now) + window - now) / 1000))
         results[i] = {0, limit, 0, retry, retry}
     else
-        results[i] = {1, limit, math.max(0, limit-count-1), reset, 0}
+        results[i] = {1, limit, math.max(0, limit-count-inherited-1), reset, 0}
     end
 end
 seen = {}
 for i = 1, n do
-    local registry, key = KEYS[4*i-3], KEYS[4*i-2]
+    local registry, key = KEYS[5*i-4], KEYS[5*i-3]
     if not seen[key] then
         seen[key] = true
         if allowed then
@@ -85,8 +102,8 @@ for i = 1, n do
         if last[2] then
             local expiry = tonumber(last[2]) + windows[key]
             redis.call('PEXPIREAT', key, expiry)
-            redis.call('SET', KEYS[4*i-1], windows[key], 'PXAT', expiry)
-            if keep[key] then redis.call('SET', KEYS[4*i], keep[key], 'PXAT', expiry) end
+            redis.call('SET', KEYS[5*i-2], windows[key], 'PXAT', expiry)
+            if keep[key] then redis.call('SET', KEYS[5*i-1], keep[key], 'PXAT', expiry) end
             redis.call('ZADD', registry, expiry, key)
             local newest = redis.call('ZREVRANGE', registry, 0, 0, 'WITHSCORES')
             redis.call('PEXPIREAT', registry, tonumber(newest[2]))
@@ -152,14 +169,15 @@ class RedisRateLimiter:
             raise ValueError("Shared rate limiting supports at most 64 rules in one phase.")
         identities = [rate_limit_identity(rule, req) for rule, _ in rules]
         buckets = [(rule.scope or endpoint_id, identity) for (rule, endpoint_id), (identity, _) in zip(rules, identities, strict=True)]
-        rows = await self._evaluate(rules, buckets, req)
+        networks = [network_bucket(bucket) if by_address else bucket for bucket, (_, by_address) in zip(buckets, identities, strict=True)]
+        rows = await self._evaluate(rules, buckets, networks, req)
         # Count new clients by their wider network instead, so that one network cannot shut out all the others.
         wait = math.inf
         if by_address := [index for index in _refused_rules(rows) if identities[index][1]]:
             for index in by_address:
-                buckets[index] = network_bucket(buckets[index])
+                buckets[index] = networks[index]
             wait = rows[0][1]
-            rows = await self._evaluate(rules, buckets, req)
+            rows = await self._evaluate(rules, buckets, networks, req)
         if isinstance(rows, list) and rows and isinstance(rows[0], list) and rows[0][:1] == [-1]:
             req.scope["flasgo.rate_limit_capacity"] = True
             wait = max(1, int(min(wait, rows[0][1])))  # Room in either scope is enough.
@@ -171,16 +189,25 @@ class RedisRateLimiter:
         except (TypeError, ValueError, IndexError) as exc:
             raise StoreUnavailable("Shared limiter returned invalid accounting data.") from exc
 
-    async def _evaluate(self, rules: list[tuple[RateLimitRule, str]], buckets: list[tuple[str, str]], req: Request) -> Any:
-        """Run the script for rules that count against the given buckets, each a scope and an identity."""
+    async def _evaluate(
+        self, rules: list[tuple[RateLimitRule, str]], buckets: list[tuple[str, str]], networks: list[tuple[str, str]], req: Request
+    ) -> Any:
+        """Run the script for rules that count against the given buckets, each a scope and an identity.
+
+        ``networks`` holds the bucket of each client's wider network, or its own bucket again if it has none.
+        """
         keys: list[str] = []
         args: list[str | int] = [self.max_keys, uuid4().hex]
-        for (rule, _endpoint_id), (scope, identity) in zip(rules, buckets, strict=True):
-            key = self.store.key("ratelimit:" + json.dumps([scope, identity]))
-            keys.extend((self.store.key("ratelimit-registry:" + scope), key, key + ":window", key + ":quota"))
+        for (rule, _endpoint_id), bucket, network in zip(rules, buckets, networks, strict=True):
+            key = self._bucket_key(bucket)
+            network_key = key if network == bucket else self._bucket_key(network)
+            keys.extend((self.store.key("ratelimit-registry:" + bucket[0]), key, key + ":window", key + ":quota", network_key))
             shared = shared_scope(rule, req)
             args.extend((rule.requests, math.ceil(rule.window_seconds * 1000), math.ceil(shared.window_seconds * 1000), shared.requests))
         return await self.store.evaluate(_LIMIT_SCRIPT, keys, args)
+
+    def _bucket_key(self, bucket: tuple[str, str]) -> str:
+        return self.store.key("ratelimit:" + json.dumps(bucket))
 
 
 def _refused_rules(rows: Any) -> list[int]:

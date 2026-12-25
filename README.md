@@ -462,7 +462,7 @@ def report_summary():
     return {"summary": []}
 ```
 
-Each scope tracks up to 10,000 clients (`RateLimiter(max_keys=...)`) without affecting other scopes. While it is full, new clients are counted by their wider network (/24 or /48) instead, so that one large network cannot shut everyone else out. New clients are refused if 10,000 networks are tracked too, or if a `key_func` names the client. A limit above the route decorator, on a `functools.wraps` wrapper that has no route of its own, applies to the route decorator directly below that wrapper.
+Each scope tracks up to 10,000 clients (`RateLimiter(max_keys=...)`) without affecting other scopes. While it is full, new clients are counted by their wider network (/24 or /48) instead, so that one large network cannot shut everyone else out. Those requests still count for the client once there is room again. New clients are refused if 10,000 networks are tracked too, or if a `key_func` names the client. A limit above the route decorator, on a `functools.wraps` wrapper that has no route of its own, applies to the route decorator directly below that wrapper.
 
 Routes with the same `scope` share one quota, also when their windows differ, which is useful when several endpoints perform the same expensive operation. For authenticated APIs, pass a `key_func` to limit by a stable user or API-key identity instead of only by IP:
 

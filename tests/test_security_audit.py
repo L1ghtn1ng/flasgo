@@ -55,6 +55,7 @@ from flasgo import (
     rate_limit,
     session,
 )
+from flasgo import ratelimit as ratelimit_module
 from flasgo._callables import _stand_ins
 from flasgo._clients import client_key, wider_client_key
 from flasgo._request import _sanitize_filename
@@ -1967,6 +1968,94 @@ def test_one_large_network_cannot_shut_new_clients_out_of_a_route() -> None:
         # Identities from a key function have no network, even if they look like an address.
         assert [await _get(app, "/user", "192.0.2.1", (b"x-user", b"10.0.0.%d" % index)) for index in range(7)] == [200] * 5 + [429] * 2
         assert await _get(app, "/user", "192.0.2.1") == 200
+
+    asyncio.run(main())
+
+
+def test_room_for_a_new_bucket_does_not_give_a_client_a_second_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    monkeypatch.setattr("flasgo.ratelimit.time.monotonic", lambda: now)
+    limiter = RateLimiter(max_keys=1)
+    short, login = RateLimitRule(5, 10, scope="login"), RateLimitRule(3, 60, scope="login")
+
+    async def check(client: str, rule: RateLimitRule = login) -> tuple[bool, int, int]:
+        decision = await limiter.check(rule, _request(client), endpoint_id="unused")
+        return decision.allowed, decision.remaining, decision.reset_after
+
+    async def main() -> None:
+        nonlocal now
+        await check("192.0.2.1", short)  # Fills the table for ten seconds.
+        now = 5.0
+        assert await check("198.51.100.7") == (True, 2, 60)
+        now = 9.0
+        assert await check("198.51.100.7") == (True, 1, 56)
+        now = 11.0
+        assert await check("198.51.100.7") == (True, 0, 54)  # Has its own bucket now.
+        assert await check("198.51.100.7") == (False, 0, 54)
+        now = 66.0
+        assert await check("198.51.100.7") == (True, 0, 3)
+        now = 70.0
+        assert await check("198.51.100.7") == (True, 0, 1)
+
+    asyncio.run(main())
+
+
+def test_clients_of_a_network_get_quotas_of_their_own_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Requests that keep arriving after a scope was full must not keep a network on one shared quota."""
+    now = 0.0
+    monkeypatch.setattr("flasgo.ratelimit.time.monotonic", lambda: now)
+    limiter = RateLimiter(max_keys=3)
+    rule = RateLimitRule(2, 60, scope="login")
+
+    async def allowed(client: str) -> bool:
+        return (await limiter.check(rule, _request(client), endpoint_id="unused")).allowed
+
+    async def main() -> None:
+        nonlocal now
+        for index in range(3):
+            assert await allowed(f"192.0.{index}.1")
+        now = 30.0
+        assert [await allowed(f"198.51.100.{index}") for index in range(3)] == [True, True, False]
+        now = 61.0
+        assert [await allowed(f"198.51.100.{index}") for index in range(3)] == [False] * 3
+        now = 91.0
+        assert [await allowed(f"198.51.100.{index}") for index in range(3)] == [True] * 3
+        assert [await allowed(f"198.51.100.{index}") for index in range(3)] == [True] * 3
+        assert not limiter._scope_sizes["login" + ratelimit_module._NETWORKS]
+
+    asyncio.run(main())
+
+
+def test_room_for_a_new_entry_does_not_allow_a_client_twice_the_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 1.0
+    monkeypatch.setattr("flasgo.security.time.monotonic", lambda: now)
+    throttle = _throttle(max_clients=1)
+    throttle.register("192.0.2.1")
+    now = 50.0
+    for _ in range(3):
+        throttle.register("198.51.100.7")
+    now = 62.0  # The first client's window has ended.
+    assert throttle.is_limited("198.51.100.7")
+    assert not throttle.is_limited("203.0.113.1")
+    now = 111.0
+    assert not throttle.is_limited("198.51.100.7")
+    throttle.register("198.51.100.7")
+    assert list(throttle._clients) == ["198.51.100.7"]
+    assert not throttle._networks
+
+
+def test_an_unfinished_attempt_does_not_keep_its_neighbours_on_a_shared_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 1.0
+    monkeypatch.setattr("flasgo.security.time.monotonic", lambda: now)
+    throttle = _throttle(max_clients=1)
+    throttle.register("192.0.2.1")
+
+    async def main() -> None:
+        nonlocal now
+        async with throttle.attempt("198.51.100.1"):  # Counted by network, without a failure.
+            now = 62.0
+            throttle.register("198.51.100.2")
+            assert list(throttle._clients) == ["198.51.100.2"]
 
     asyncio.run(main())
 

@@ -673,9 +673,16 @@ class SecurityFailureThrottle:
         key = client + scope
         if (place := self._places.get(key)) is not None:
             return place.table, place.key
-        if key in self._clients or len(self._clients) < self._max_clients:
+        if key in self._clients:
+            return self._clients, key
+        has_room = len(self._clients) < self._max_clients
+        if has_room and not self._networks:
             return self._clients, key
         network = wider_client_key(client)
+        if has_room and (network is None or not self._networks.get(network, (0, 0))[1]):
+            return self._clients, key
+        # Failures counted by network stay there until their window ends, or the client could cause as many again as soon as
+        # there is room for its own entry.
         if network is not None and (network in self._networks or len(self._networks) < self._max_clients):
             return self._networks, network  # Without the scope, so that a network cannot take more than one place.
         return None, key
