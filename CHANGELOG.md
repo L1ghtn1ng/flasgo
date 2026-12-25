@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+### Added
+
+- `python -m benchmarks.requests` measures in-process request overhead with the default security settings, browser-like
+  headers, and session and CSRF cookies.
+
+### Changed
+
+- Requests take less framework time. Response header and cookie validation, host checks, route lookup, cookie parsing,
+  CORS origin parsing, and the setup of unused dependency scopes are cheaper; no check was removed.
+- Typed request bodies and `response_model` projection are faster, most of all for lists of models. Validation limits and
+  error output are unchanged.
+- Multipart parsing copies uploaded data once instead of twice.
+- Static files smaller than 64 KiB are opened, read, and closed in one worker-thread call. If the first read of a static
+  file fails, the request now fails before a response is started, as it already did when the file could not be opened.
+- WebSocket, SSE, and NDJSON messages reuse JSON encoders and decoders.
+- In-process rate limit checks are faster for clients with a long request history. A rule looks back no further than its own
+  limit, so a low limit stays cheap in a `scope` shared with rules that keep many more requests.
+- Applications with many routes start faster.
+
+### Security
+
+- Cleaning an uploaded file's name takes linear time. A multipart body under the default size limit, with crafted names
+  that alternated spaces and dots, could previously block the event loop for a few hundred milliseconds. Keep
+  `MAX_REQUEST_BODY_BYTES` as low as the application allows: parsing other crafted multipart headers is linear but not free.
+
 ## [0.12.0] - 2026-11-17
 
 ### Upgrading from 0.11.1

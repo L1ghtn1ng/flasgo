@@ -201,6 +201,9 @@ requests, 16-chunk streams, and scrapes after observing 1 or 100 routes. It uses
 reports median request microseconds, scrape milliseconds, and scrape body bytes. Compare the same script and Python
 environment against the previous revision; local overhead measurements are not production capacity estimates.
 
+Run `python -m benchmarks.requests` for the same kind of measurement of ordinary requests under the default security settings:
+JSON responses, session writes, typed request bodies, and lookups among 100 routes. Name scenarios to run only those.
+
 ### Historical comparison: 0.9.0 vs 0.9.1 (2026-09-06)
 
 These figures measured the 0.9.1 metrics additions and predate 0.10.0 and 0.11.0; rerun the command above for

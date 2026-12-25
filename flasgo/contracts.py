@@ -1,10 +1,11 @@
 import inspect
+import math
 from collections.abc import Mapping
 from dataclasses import MISSING, dataclass, fields, is_dataclass
 from dataclasses import field as dataclass_field
 from datetime import date, datetime
 from enum import Enum
-from typing import Annotated, Any, Literal, Union, get_args, get_origin
+from typing import Annotated, Any, Literal, Union, cast, get_args, get_origin
 from uuid import UUID
 
 from ._request import Request
@@ -14,12 +15,16 @@ from .validation import (
     RequestValidationError,
     ValidationBudget,
     _model_hints,
+    _origin_and_args,
     _problem,
+    _unwrap_annotated,
     to_jsonable,
     validate_value,
 )
 
 RESPONSE_WORK_MULTIPLIER = 100
+_CONTAINERS = (dict, list, tuple, set, frozenset, Mapping)
+_SEQUENCES = (list, tuple, set, frozenset)
 
 
 @dataclass(slots=True, frozen=True)
@@ -27,7 +32,7 @@ class _Failure:
     error: Exception
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True)  # not frozen: one is built per container, and a frozen __init__ is several times slower
 class _Projected:
     """A memoized projection: its result, the nodes it expands to in the output, and its height below its root."""
 
@@ -195,8 +200,22 @@ def _project(model: object, value: object, budget: ValidationBudget, depth: int,
     wherever it is reused: its expanded size toward the work limit, since ``Response.json`` writes it out at every
     occurrence, and its height toward the depth limit.
     """
+    kind = type(value)
+    if (
+        (model is kind or model is Any)
+        and (kind is str or kind is int or kind is bool or value is None or (kind is float and math.isfinite(cast(float, value))))
+        and depth <= budget.max_depth
+        and budget.work + 2 <= budget.max_work
+        and memo.size < budget.max_work
+    ):
+        # An exact JSON scalar passes unchanged. Charge what the full path does: one unit here and one in
+        # ``validate_value``. When any limit would be exceeded, the full path below raises the error.
+        budget.work += 2
+        memo.size += 1
+        memo.deepest = max(memo.deepest, depth)
+        return value
     size_before = memo.size
-    if not isinstance(value, Mapping | list | tuple | set | frozenset) and not (is_dataclass(value) and not isinstance(value, type)):
+    if not isinstance(value, _CONTAINERS) and not (is_dataclass(value) and not isinstance(value, type)):
         try:
             result = _project_value(model, value, budget, depth, memo)
         except BaseException:
@@ -268,17 +287,17 @@ def _project_value(model: object, value: object, budget: ValidationBudget, depth
         ResponseValidationError: If the value does not satisfy the model.
     """
     budget.consume(location=("response",), depth=depth)
-    if get_origin(model) is Annotated:
-        model = get_args(model)[0]
-    if is_dataclass(model) and isinstance(model, type):
-        if not isinstance(value, Mapping) and not (is_dataclass(value) and not isinstance(value, type)):
+    model = _unwrap_annotated(model)
+    if isinstance(model, type) and is_dataclass(model):
+        is_mapping = isinstance(value, Mapping)
+        if not is_mapping and not (is_dataclass(value) and not isinstance(value, type)):
             raise ResponseValidationError
         hints = _model_hints(model)
         result = {}
         for field in fields(model):
             if field.name.startswith("_"):
                 continue
-            field_value = value.get(field.name, MISSING) if isinstance(value, Mapping) else getattr(value, field.name, MISSING)
+            field_value = value.get(field.name, MISSING) if is_mapping else getattr(value, field.name, MISSING)
             if field_value is MISSING:
                 if field.default is not MISSING:
                     field_value = field.default
@@ -288,8 +307,7 @@ def _project_value(model: object, value: object, budget: ValidationBudget, depth
                     raise ResponseValidationError
             result[field.name] = _project(hints.get(field.name, field.type), field_value, budget, depth + 1, memo)
         return result
-    origin = get_origin(model)
-    args = get_args(model)
+    origin, args = _origin_and_args(model)
     if origin is Union:
         # Try the dataclass members the value is an instance of first (its own class before its bases): projecting a
         # ``Dog`` through a structurally compatible ``Cat`` listed earlier would silently drop the ``Dog``'s fields.
@@ -302,6 +320,15 @@ def _project_value(model: object, value: object, budget: ValidationBudget, depth
             )
             args = (*matching, *(member for member in args if member not in matching))
         for member in args:
+            if (
+                value is None
+                and (member is str or member is int or member is bool or member is float)
+                and depth < budget.max_depth
+                and budget.work + 2 <= budget.max_work
+            ):
+                # ``str | None`` with null: the scalar is certain to reject it, so charge its work without raising.
+                budget.work += 2
+                continue
             try:
                 return _project(member, value, budget, depth + 1, memo)
             except RequestValidationError as exc:
@@ -311,7 +338,7 @@ def _project_value(model: object, value: object, budget: ValidationBudget, depth
                 pass
         raise ResponseValidationError
     if origin in {list, tuple, set, frozenset} or model in {list, tuple, set, frozenset}:
-        if not isinstance(value, list | tuple | set | frozenset):
+        if not isinstance(value, _SEQUENCES):
             raise ResponseValidationError
         if origin is tuple and args and args[-1] is not Ellipsis:
             if len(value) != len(args):
@@ -327,7 +354,8 @@ def _project_value(model: object, value: object, budget: ValidationBudget, depth
         for key, item in value.items():
             if not isinstance(key, str):
                 raise ResponseValidationError
-            validate_value(key_type, key, location=("response",), budget=budget)
+            if not budget.accept_exact(key_type, key, 0):
+                validate_value(key_type, key, location=("response",), budget=budget)
             result[key] = _project(item_type, item, budget, depth + 1, memo)
         return result
     if model in {Any, object, inspect.Signature.empty}:
@@ -335,7 +363,7 @@ def _project_value(model: object, value: object, budget: ValidationBudget, depth
             return _project(type(value), value, budget, depth + 1, memo)
         if isinstance(value, Mapping):
             return _project(dict[str, Any], value, budget, depth + 1, memo)
-        if isinstance(value, list | tuple | set | frozenset):
+        if isinstance(value, _SEQUENCES):
             return _project(list[Any], value, budget, depth + 1, memo)
         if isinstance(value, Enum):
             return _project(Any, value.value, budget, depth + 1, memo)
