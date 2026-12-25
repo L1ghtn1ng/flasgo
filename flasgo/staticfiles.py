@@ -1,7 +1,7 @@
 import asyncio
-import codecs
 import mimetypes
 import os
+import re
 from dataclasses import dataclass
 from email.utils import formatdate
 from functools import lru_cache
@@ -16,7 +16,12 @@ from .response import Response
 from .types import Send
 
 _STREAM_CHUNK_SIZE = 64 * 1024
-_ENCODING_SAMPLE_SIZE = 1024 * 1024
+_MAX_CHECKED_SIZE = 1024 * 1024
+# The encoding that an HTML, CSS, or XML file names itself.
+_DECLARED_ENCODING = re.compile(
+    rb"""<meta[\s/][^<>]*?charset\s*=\s*["']?\s*([^\s"'/<>;]+)|\A(?:@charset\s+"([^"]*)"|<\?xml\s[^<>]*?encoding\s*=\s*["']([^"']*))""",
+    re.IGNORECASE,
+)
 
 
 def _open_static_file(path: Path) -> BinaryIO:
@@ -212,18 +217,22 @@ def _locate_static_file(directory: StaticDirectory, relative: PurePosixPath, is_
 def _is_utf8(path: Path, modified: int, size: int) -> bool:
     """Return whether a text file is certainly UTF-8. ``modified`` and ``size`` identify its version in the cache.
 
-    The header has priority over what the file itself declares, such as ``<meta charset="windows-1252">``.
+    When in doubt it is not, because the header has priority over what the file declares and what the browser detects.
     """
+    if size > _MAX_CHECKED_SIZE:
+        return False
     with path.open("rb") as file:
-        sample = file.read(_ENCODING_SAMPLE_SIZE)
-    if b"\x1b" in sample or b"\0" in sample:
+        content = file.read(_MAX_CHECKED_SIZE)
+    if b"\x1b" in content or b"\0" in content:
         return False  # Bytes of ISO-2022-JP or UTF-16, which are valid UTF-8 too.
+    declared = _DECLARED_ENCODING.search(content)
+    if declared is not None and declared[declared.lastindex or 0].lower() not in {b"utf-8", b"utf8"}:
+        return False
     try:
-        text = codecs.getincrementaldecoder("utf-8")().decode(sample, final=size <= len(sample))
+        content.decode("utf-8")
     except UnicodeDecodeError:
         return False
-    # Another encoding may only show later in a long file that starts with plain ASCII.
-    return size <= len(sample) or not text.isascii()
+    return True
 
 
 def _etag_matches(if_none_match: str | None, etag: str) -> bool:

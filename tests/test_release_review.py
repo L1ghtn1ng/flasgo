@@ -2214,9 +2214,20 @@ def test_an_exhausted_event_source_cannot_hold_the_stream_open(ended_by: str) ->
         ("page.html", '<meta charset="windows-1252">é'.encode("cp1252"), "text/html"),
         ("page.html", '<meta charset="iso-2022-jp">日本'.encode("iso2022_jp"), "text/html"),
         ("page.txt", "text".encode("utf-16-le"), "text/plain"),
-        ("page.txt", b"a" * (1024 * 1024 - 1) + "é".encode(), "text/plain"),  # Not certain after one MiB.
-        ("page.txt", "é".encode() + b"a" * 1024 * 1024, "text/plain; charset=utf-8"),
-        ("page.txt", "é".encode() + b"a" * (1024 * 1024 - 3) + "é".encode(), "text/plain; charset=utf-8"),  # Cut in the middle of "é".
+        ("page.txt", "é".encode() + b"a" * (1024 * 1024 - 2), "text/plain; charset=utf-8"),
+        ("page.txt", "é".encode() + b"a" * (1024 * 1024 - 2) + b"\xe9", "text/plain"),  # Too long to check for every version.
+        # All of these are valid UTF-8, but the file says that it means something else.
+        ("page.html", b"<meta charset=windows-1252>\xc3\xa9", "text/html"),
+        ("page.html", b'<META name="a"/><Meta http-equiv="Content-Type" content="text/html; charset=ISO-8859-1">', "text/html"),
+        ("page.html", b"<!-- " + b"a" * 5000 + b"--><meta charset = 'koi8-r' >", "text/html"),
+        ("page.css", b'@charset "windows-1252"; a { content: "\xc3\xa9" }', "text/css"),
+        ("page.html", b"<?xml version='1.0' encoding='iso-8859-1'?><a>\xc3\xa9</a>", "text/html"),
+        # The same, but it says UTF-8, or only mentions an encoding.
+        ("page.html", b'<meta http-equiv="Content-Type" content="text/html; charset=UTF8">\xc3\xa9', "text/html; charset=utf-8"),
+        ("page.css", b'@charset "UTF-8";', "text/css; charset=utf-8"),
+        ("page.html", b'<meta name="a"><p>charset=windows-1252 \xc3\xa9', "text/html; charset=utf-8"),
+        ("page.html", b'<?xml version="1.0" encoding="utf-8"?>', "text/html; charset=utf-8"),
+        ("page.txt", b"Use charset=windows-1252 or an encoding='iso-8859-1' \xc3\xa9", "text/plain; charset=utf-8"),
         ("page.txt", b"", "text/plain; charset=utf-8"),
         ("page.js", b"// caf\xc3", "text/javascript"),
         ("page.css.gz", b"\x1f\x8b", "text/css"),

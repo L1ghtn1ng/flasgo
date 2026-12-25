@@ -128,8 +128,8 @@
 - If several applications share a `JinjaTemplates` object, `url_for` in a template builds the URLs of the application that handles
   the request or renders the template. `Flasgo(templates=...)` adds `url_for` to templates that have none.
 - Routes with `{braces}`, and routes added to a blueprint that is already registered, cause a `RuntimeWarning`.
-- Static text files that are UTF-8 are sent with `charset=utf-8`. Browsers still detect other encodings themselves, for example
-  from `<meta charset="windows-1252">`. Compressed files, and long ones that start with a MiB of plain ASCII, get no charset either.
+- Static text files that are UTF-8 are sent with `charset=utf-8`. As before, there is no charset for files that are not, that name
+  another encoding themselves, as in `<meta charset="windows-1252">`, that are compressed, or that are larger than 1 MiB.
 - Several routes for one path can share a name, so `url_for("login")` works with separate `GET` and `POST` routes.
 - `abort()` before `accept()` refuses a WebSocket with that status. It was logged as an error and sent as `500`.
 - Response headers in the test client are case-insensitive.
