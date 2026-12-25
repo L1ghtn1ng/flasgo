@@ -2,6 +2,7 @@ import asyncio
 import heapq
 import math
 import time
+from bisect import bisect_right
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -151,19 +152,21 @@ class RateLimiter:
 
     @staticmethod
     def _decide(rule: RateLimitRule, request_times: deque[float], *, now: float) -> RateLimitDecision:
-        cutoff = now - rule.window_seconds
-        recent_times = [timestamp for timestamp in request_times if timestamp > cutoff]
-        if len(recent_times) >= rule.requests:
+        # Timestamps are appended in ascending order, so the entries still inside this rule's window form a suffix. Finding
+        # where it starts avoids copying the whole history on every request, including requests that are already denied.
+        first_recent = bisect_right(request_times, now - rule.window_seconds)
+        recent_count = len(request_times) - first_recent
+        if recent_count >= rule.requests:
             # A shared scope can hold more entries than this rule allows; the request becomes possible once
             # enough of them expire to bring the count below the limit, not when the oldest one expires.
-            blocking = recent_times[len(recent_times) - rule.requests]
+            blocking = request_times[-rule.requests]
             retry_after = _seconds_until(blocking + rule.window_seconds, now=now)
             return RateLimitDecision(allowed=False, limit=rule.requests, remaining=0, reset_after=retry_after, retry_after=retry_after)
-        oldest = recent_times[0] if recent_times else now
+        oldest = request_times[first_recent] if recent_count else now
         return RateLimitDecision(
             allowed=True,
             limit=rule.requests,
-            remaining=max(0, rule.requests - len(recent_times) - 1),
+            remaining=max(0, rule.requests - recent_count - 1),
             reset_after=_seconds_until(oldest + rule.window_seconds, now=now),
             retry_after=0,
         )

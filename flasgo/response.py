@@ -17,6 +17,9 @@ if TYPE_CHECKING:
 type Headers = Mapping[str, str]
 # RFC 9110 token: header names, method names, and cookie/header wire names.
 HTTP_TOKEN_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+# Single character classes, so searching is linear. Every header of every response is checked against these.
+_HEADER_VALUE_CONTROL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")  # every C0 control except HTAB, plus DEL
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 class ResponseHeaders(dict[str, str]):
@@ -125,8 +128,9 @@ class Response:
             self.headers.pop("content-type", None)
         else:
             self.headers["content-length"] = str(len(self.body))
-        for key, value in self.headers.items():
-            _validate_header(key, value)
+        if not _all_headers_plain(self.headers):
+            for key, value in self.headers.items():
+                _validate_header(key, value)
         for cookie in self.cookies:
             _validate_set_cookie(cookie)
 
@@ -382,13 +386,30 @@ def _tuple_to_response(
     return response
 
 
+def _all_headers_plain(headers: ResponseHeaders) -> bool:
+    """Return whether every name is a token and every value is printable ASCII, which any header may contain.
+
+    Headers can change between ``prepare`` calls, so each call checks all of them; joining them first makes that cheap.
+    ``False`` does not mean invalid: :func:`_validate_header` then decides header by header, and raises the error.
+    """
+    # What send() emits, even if a subclass overrides items(). Copied because an override may return a one-shot iterator.
+    items = [*headers.items()]
+    names = [name for name, _ in items]
+    try:
+        values = "".join([value for _, value in items])
+        # Joining would hide an empty name, so that is checked separately.
+        return values.isascii() and values.isprintable() and "" not in names and HTTP_TOKEN_RE.fullmatch("".join(names)) is not None
+    except TypeError:  # A non-string name or value.
+        return False
+
+
 def _validate_header(name: str, value: str) -> None:
     """Validate header syntax and enforce cookie-specific rules for Set-Cookie."""
     if not HTTP_TOKEN_RE.fullmatch(name):
         # The token pattern is ASCII-only and excludes CR, LF, and NUL.
         msg = f"Invalid header name: {name!r}"
         raise ValueError(msg)
-    if any((ord(char) < 0x20 and char != "\t") or ord(char) == 0x7F for char in value):
+    if _HEADER_VALUE_CONTROL_RE.search(value):
         # Reject every control character except HTAB here, rather than letting the server fail mid-response.
         msg = f"Invalid header value for {name!r}"
         raise ValueError(msg)
@@ -402,7 +423,7 @@ def _validate_header(name: str, value: str) -> None:
 
 def _validate_set_cookie(value: str) -> None:
     """Reject C0 controls, DEL, and unencodable values before cookie emission."""
-    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+    if _CONTROL_RE.search(value):
         msg = "Invalid Set-Cookie value."
         raise ValueError(msg)
     try:
