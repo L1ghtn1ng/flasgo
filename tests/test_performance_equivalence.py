@@ -1,6 +1,7 @@
 """Fast paths must accept and reject exactly what the straightforward implementations do."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from typing import Annotated
@@ -14,7 +15,7 @@ from flasgo.security import host_is_allowed
 from flasgo.validation import RequestValidationError, ValidationBudget, validate_text_values, validate_value
 
 
-def _rejected(check, *args: str) -> bool:
+def _rejected(check: Callable[..., object], *args: str) -> bool:
     try:
         check(*args)
     except ValueError:
