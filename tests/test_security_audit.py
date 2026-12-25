@@ -2055,8 +2055,12 @@ def test_neighbours_cannot_push_out_requests_that_still_count_for_a_client(monke
         assert await check(61, "198.51.100.1") == (True, 0)  # Has its own bucket now.
         assert [await check(62, "198.51.100.2", search) for _ in range(4)] == [(True, 2), (True, 1), (True, 0), (False, 0)]
         assert await check(63, "198.51.100.1") == (False, 0)
+        # Besides those that it handed over, the network keeps no more than its quota.
+        for second in range(68, 110, 6):
+            assert [await check(second, "198.51.100.2", search) for _ in range(3)] == [(True, 2), (True, 1), (True, 0)]
+            assert sorted(len(times) for times in limiter._buckets.values()) == [1, 5]
         assert await check(115.5, "198.51.100.1") == (True, 0)
-        # The network keeps no more than its quota again, once the requests that it handed over have expired.
+        # Once those have expired, it keeps no more than its quota.
         for second in range(120, 180, 6):
             assert [await check(second, "198.51.100.2", search) for _ in range(3)] == [(True, 2), (True, 1), (True, 0)]
         assert {len(times) for times in limiter._buckets.values()} <= {1, 2, 3}

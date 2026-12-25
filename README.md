@@ -970,7 +970,9 @@ app.configure_static("assets", url_path="/assets", cache_max_age=86400)
 Both default to `url_path="/static"` and a one-hour `cache_max_age`; `url_path="/"` serves the directory at the site
 root. Static responses use safe path normalization, block dotfiles and directory escapes, and include `ETag` and
 `Last-Modified` headers; a matching `If-None-Match` returns `304` (`If-Modified-Since` is not evaluated). `GET` bodies stream in bounded 64 KiB chunks through worker threads;
-`HEAD` returns the same metadata without opening or reading the file. Publicly cacheable responses do not emit
+`HEAD` returns the same metadata without the content. Text files get `charset=utf-8` if they are UTF-8, name no other encoding
+themselves, and are not larger than 1 MiB. To find out, Flasgo reads such a file at the first request for each version of it,
+also for `HEAD`; it does not open files for `HEAD` otherwise. Publicly cacheable responses do not emit
 framework-managed CSRF or session cookies. If a handler changes the session and returns such a response, the change is
 dropped and logged as `session-change-dropped`. Clearing the session is the exception: the response is then sent as
 private, so that a logout takes effect.

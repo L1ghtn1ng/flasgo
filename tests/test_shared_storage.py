@@ -520,8 +520,12 @@ def test_redis_neighbours_cannot_use_up_the_quota_of_a_client_with_its_own_bucke
             answers = [await check(362, "198.51.100.2", search) for _ in range(4)]
             assert answers == [(True, 2), (True, 1), (True, 0), (False, 0)]
             assert await check(363, "198.51.100.1", api) == (False, 0)
+            # Besides those that it handed over, the network keeps no more than its quota.
+            for second in range(368, 410, 6):
+                assert [await check(second, "198.51.100.2", search) for _ in range(3)] == [(True, 2), (True, 1), (True, 0)]
+            assert await store.client.zcard(limiter._bucket_key(network_bucket(("api", "198.51.100.2")))) == 5
             assert await check(415, "198.51.100.1", api) == (True, 0)
-            # The network keeps no more than its quota again, once the requests that it handed over have expired.
+            # Once those have expired, it keeps no more than its quota.
             for second in range(420, 480, 6):
                 assert [await check(second, "198.51.100.2", search) for _ in range(3)] == [(True, 2), (True, 1), (True, 0)]
             assert await store.client.zcard(limiter._bucket_key(network_bucket(("api", "198.51.100.2")))) in {0, 3}

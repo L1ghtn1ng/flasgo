@@ -201,9 +201,10 @@ class RateLimiter:
                         if (inherited := earlier.get(bucket_key)) is not None:
                             self._bucket_starts[bucket_key] = self._handed_over[network_bucket(bucket_key)] = inherited[1]
                     request_times.append(now)
-                    kept_until = self._handed_over.get(bucket_key, -math.inf)
-                    while len(request_times) > limits[bucket_key] and request_times[0] > kept_until:
-                        request_times.popleft()
+                    kept_until = self._handed_over.get(bucket_key)
+                    kept = 0 if kept_until is None else bisect_right(request_times, kept_until)
+                    while len(request_times) - kept > limits[bucket_key]:
+                        del request_times[kept]
                     if bucket_key not in self._buckets:
                         self._scope_sizes[bucket_key[0]] += 1
                     self._buckets[bucket_key] = request_times

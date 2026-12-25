@@ -2241,3 +2241,24 @@ def test_static_text_is_only_declared_as_utf8_if_it_is(tmp_path: Path, name: str
     assert client.head(f"/static/{name}").headers["content-type"] == content_type
     (tmp_path / name).write_bytes(b"\xe9 changed")
     assert "charset" not in client.get(f"/static/{name}").headers["content-type"]
+
+
+def test_the_encoding_of_a_static_file_is_checked_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[str] = []
+    original = Path.open
+
+    def count(self: Path, *args: Any, **kwargs: Any) -> Any:
+        opened.append(self.name)
+        return original(self, *args, **kwargs)
+
+    (tmp_path / "page.html").write_bytes(b"text")
+    (tmp_path / "logo.png").write_bytes(b"image")
+    (tmp_path / "long.txt").write_bytes(b"a" * (1024 * 1024 + 1))
+    client = Flasgo(static_folder=tmp_path).test_client()
+    monkeypatch.setattr(Path, "open", count)
+    for _ in range(3):
+        for name in ("page.html", "logo.png", "long.txt"):
+            assert client.head(f"/static/{name}").status_code == 200
+    assert opened == ["page.html"]
+    assert client.get("/static/page.html").text == "text"
+    assert opened == ["page.html"] * 2  # To send it.
