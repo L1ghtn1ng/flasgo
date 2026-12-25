@@ -2222,7 +2222,12 @@ def test_an_exhausted_event_source_cannot_hold_the_stream_open(ended_by: str) ->
         ("page.html", b"<!-- " + b"a" * 5000 + b"--><meta charset = 'koi8-r' >", "text/html"),
         ("page.css", b'@charset "windows-1252"; a { content: "\xc3\xa9" }', "text/css"),
         ("page.html", b"<?xml version='1.0' encoding='iso-8859-1'?><a>\xc3\xa9</a>", "text/html"),
+        ("page.html", b'<!-- <meta charset="utf-8"> --><meta charset="windows-1252"><p>\xc3\xa9</p>', "text/html"),
+        ("page.html", b'<meta content="charset=utf-8" charset="windows-1252">\xc3\xa9', "text/html"),
+        ("page.html", b'<meta content="a > b" charset="windows-1252">\xc3\xa9', "text/html"),
+        ("page.html", b'<?xml version="1.0" encoding="utf-8"?><meta charset="windows-1252">\xc3\xa9', "text/html"),
         # The same, but it says UTF-8, or only mentions an encoding.
+        ("page.html", b'<!-- <meta charset="utf-8"> --><meta charset="UTF-8">\xc3\xa9', "text/html; charset=utf-8"),
         ("page.html", b'<meta http-equiv="Content-Type" content="text/html; charset=UTF8">\xc3\xa9', "text/html; charset=utf-8"),
         ("page.css", b'@charset "UTF-8";', "text/css; charset=utf-8"),
         ("page.html", b'<meta name="a"><p>charset=windows-1252 \xc3\xa9', "text/html; charset=utf-8"),
@@ -2262,3 +2267,10 @@ def test_the_encoding_of_a_static_file_is_checked_once(tmp_path: Path, monkeypat
     assert opened == ["page.html"]
     assert client.get("/static/page.html").text == "text"
     assert opened == ["page.html"] * 2  # To send it.
+
+
+def test_checking_the_encoding_of_a_static_file_does_not_take_long(tmp_path: Path) -> None:
+    (tmp_path / "page.html").write_bytes(b"<meta charset=" + b" " * 30_000)
+    started = time.perf_counter()
+    assert Flasgo(static_folder=tmp_path).test_client().head("/static/page.html").status_code == 200
+    assert time.perf_counter() - started < 1

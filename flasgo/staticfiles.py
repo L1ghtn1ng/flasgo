@@ -17,11 +17,10 @@ from .types import Send
 
 _STREAM_CHUNK_SIZE = 64 * 1024
 _MAX_CHECKED_SIZE = 1024 * 1024
-# The encoding that an HTML, CSS, or XML file names itself.
-_DECLARED_ENCODING = re.compile(
-    rb"""<meta[\s/][^<>]*?charset\s*=\s*["']?\s*([^\s"'/<>;]+)|\A(?:@charset\s+"([^"]*)"|<\?xml\s[^<>]*?encoding\s*=\s*["']([^"']*))""",
-    re.IGNORECASE,
-)
+# Where HTML, CSS, and XML files name their encoding.
+_META_TAG = re.compile(rb"<meta[\s/][^<]*", re.IGNORECASE)
+_META_ENCODING = re.compile(rb"""charset\s*=\s*+["']?\s*+([^\s"'/<>;]+)""", re.IGNORECASE)
+_FIRST_LINE_ENCODING = re.compile(rb"""@charset\s+"([^"]*)"|<\?xml\s[^<>]*?encoding\s*=\s*["']([^"']*)""", re.IGNORECASE)
 
 
 def _open_static_file(path: Path) -> BinaryIO:
@@ -225,8 +224,11 @@ def _is_utf8(path: Path, modified: int, size: int) -> bool:
         content = file.read(_MAX_CHECKED_SIZE)
     if b"\x1b" in content or b"\0" in content:
         return False  # Bytes of ISO-2022-JP or UTF-16, which are valid UTF-8 too.
-    declared = _DECLARED_ENCODING.search(content)
-    if declared is not None and declared[declared.lastindex or 0].lower() not in {b"utf-8", b"utf8"}:
+    # All of them, because the first may be in a comment.
+    declared = [name for tag in _META_TAG.findall(content) for name in _META_ENCODING.findall(tag)]
+    if (first_line := _FIRST_LINE_ENCODING.match(content)) is not None:
+        declared.append(first_line[1] or first_line[2] or b"")
+    if any(name.lower() not in {b"utf-8", b"utf8"} for name in declared):
         return False
     try:
         content.decode("utf-8")
