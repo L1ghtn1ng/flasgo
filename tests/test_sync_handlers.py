@@ -17,6 +17,7 @@ from typing import Annotated, Any
 import pytest
 
 from flasgo import Body, Depends, Flasgo, Request, Response, User, bearer_token_backend, current_user, request, session
+from flasgo._threads import WorkerThreads
 from flasgo.security import SecurityConfig, SecurityFailureThrottle
 
 _TIMEOUT = 5
@@ -341,6 +342,25 @@ def test_cancelled_request_waiting_for_a_worker_never_runs_its_handler() -> None
 
     asyncio.run(main())
     assert calls == ["running"]
+
+
+def test_abandoned_waits_for_a_worker_are_not_kept() -> None:
+    workers = WorkerThreads(1)
+
+    async def main() -> None:
+        await workers.acquire_slot(wait=True)
+        leaving = [asyncio.create_task(workers.acquire_slot(wait=True)) for _ in range(20)]
+        staying = asyncio.create_task(workers.acquire_slot(wait=True))
+        await asyncio.sleep(0.01)
+        for task in leaving:
+            task.cancel()
+        await asyncio.gather(*leaving, return_exceptions=True)
+        assert len(workers._waiting) == 1
+        workers.return_slot()
+        await asyncio.wait_for(staying, _TIMEOUT)
+
+    asyncio.run(main())
+    assert not workers._waiting
 
 
 def test_stop_iteration_from_a_sync_handler_is_a_server_error() -> None:

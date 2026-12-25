@@ -1819,6 +1819,114 @@ def test_parallel_attempts_are_held_back_by_network_when_the_table_is_full() -> 
     assert tested == 3
 
 
+def test_parallel_attempts_cannot_overfill_the_failure_tables() -> None:
+    throttle = _throttle(2)
+    rejected: list[str] = []
+
+    async def fail(client: str, go: asyncio.Event) -> None:
+        async with throttle.attempt(client):
+            if throttle.is_limited(client):
+                rejected.append(client)
+                return
+            await go.wait()
+            throttle.register(client)
+
+    async def main() -> None:
+        go = asyncio.Event()
+        tasks = [asyncio.create_task(fail(f"10.0.{index}.1", go)) for index in range(10)]
+        await asyncio.sleep(0.01)
+        go.set()
+        await asyncio.gather(*tasks)
+
+    asyncio.run(main())
+    assert (len(throttle._clients), len(throttle._networks)) == (2, 2)
+    assert rejected == [f"10.0.{index}.1" for index in range(4, 10)]
+    assert not throttle._held
+
+
+def test_successful_attempts_leave_room_for_other_clients() -> None:
+    throttle = _throttle(2)
+
+    async def main() -> None:
+        for index in range(10):
+            async with throttle.attempt(f"10.0.{index}.1"), throttle.attempt(f"10.0.{index}.1"):
+                assert not throttle.is_limited(f"10.0.{index}.1")
+
+    asyncio.run(main())
+    assert not throttle._clients
+    assert not throttle._networks
+    assert not throttle._held
+
+
+def test_an_attempt_keeps_its_place_after_the_window_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    throttle = _throttle(1)
+    monkeypatch.setattr("flasgo.security.time.monotonic", lambda: now)
+
+    async def main() -> None:
+        nonlocal now
+        async with throttle.attempt("192.0.2.1"):
+            now = 61.0
+            throttle.register("198.51.100.1")
+            assert list(throttle._clients) == ["192.0.2.1"]
+
+    asyncio.run(main())
+    assert not throttle._clients
+
+
+def test_a_slow_attempt_does_not_shorten_the_window_of_its_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 1.0
+    throttle = _throttle(3, limit=1)
+    monkeypatch.setattr("flasgo.security.time.monotonic", lambda: now)
+
+    async def main() -> None:
+        nonlocal now
+        async with throttle.attempt("192.0.2.1"):
+            now = 10.0
+            throttle.register("198.51.100.1")
+            now = 30.0
+            throttle.register("192.0.2.1")
+
+    asyncio.run(main())
+    now = 75.0
+    assert throttle.is_limited("192.0.2.1")
+    assert not throttle.is_limited("198.51.100.1")
+    assert list(throttle._clients) == ["192.0.2.1"]  # The entry that expired first does not wait for the other one.
+
+
+@pytest.mark.parametrize("window", [60, 0.02])
+def test_abandoned_waits_are_not_kept(window: float) -> None:
+    """Waits end early when the client leaves, or start again whenever the window ends."""
+    config = SecurityConfig(secret_key="x" * 40, security_failure_rate_limit=1)
+    config.security_failure_window_seconds = window  # ty: ignore[invalid-assignment]
+    throttle = SecurityFailureThrottle(config)
+    entered: list[str] = []
+
+    async def attempt(name: str, go: asyncio.Event) -> None:
+        async with throttle.attempt("client"):
+            entered.append(name)
+            await go.wait()
+
+    async def main() -> None:
+        go = asyncio.Event()
+        holder = asyncio.create_task(attempt("holder", go))
+        await asyncio.sleep(0)
+        leaving = [asyncio.create_task(attempt("leaving", asyncio.Event())) for _ in range(20)]
+        staying = asyncio.create_task(attempt("staying", go))
+        await asyncio.sleep(0.001 if window == 60 else 0.05)
+        assert not any(waiter.cancelled() for waiting in throttle._waiting.values() for waiter in waiting)
+        for task in leaving:
+            task.cancel()
+        await asyncio.gather(*leaving, return_exceptions=True)
+        assert sum(map(len, throttle._waiting.values())) <= 1
+        go.set()
+        await asyncio.wait_for(asyncio.gather(holder, staying), 5)
+
+    asyncio.run(main())
+    assert {"holder", "staying"} <= set(entered)
+    assert not throttle._waiting
+
+
 # Rate limiting
 
 

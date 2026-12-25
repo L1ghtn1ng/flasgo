@@ -5,7 +5,7 @@ import inspect
 import os
 import queue
 import threading
-from collections import deque
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Generator
 from concurrent.futures import Future
 from contextlib import AbstractAsyncContextManager, contextmanager, suppress
@@ -39,7 +39,7 @@ class WorkerThreads:
         self._pid = os.getpid()
         self._lock = threading.Lock()
         self._used = 0
-        self._waiting: deque[Future[None]] = deque()
+        self._waiting: OrderedDict[Future[None], None] = OrderedDict()
         self._idle: list[_Calls] = []
 
     def for_request(self) -> RequestThread:
@@ -93,7 +93,7 @@ class WorkerThreads:
                 self._used += 1
                 return None
             waiter: Future[None] = Future()
-            self._waiting.append(waiter)
+            self._waiting[waiter] = None
             return waiter
 
     async def acquire_slot(self, *, wait: bool) -> None:
@@ -106,6 +106,9 @@ class WorkerThreads:
         except asyncio.CancelledError:
             if not waiter.cancelled():
                 self.return_slot()
+            else:
+                with self._lock:
+                    self._waiting.pop(waiter, None)
             raise
 
     def return_slot(self) -> None:
@@ -114,7 +117,7 @@ class WorkerThreads:
         with self._lock:
             self._used -= 1
             while granted is None and self._waiting and self._used < self._limit:
-                waiter = self._waiting.popleft()
+                waiter, _ = self._waiting.popitem(last=False)
                 if waiter.set_running_or_notify_cancel():
                     self._used += 1
                     granted = waiter

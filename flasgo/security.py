@@ -5,7 +5,7 @@ import re
 import secrets
 import time
 from annotationlib import Format
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
@@ -486,9 +486,10 @@ class SecurityFailureThrottle:
     An IPv6 client is counted by its /64 network. Tracking is bounded to ``max_clients`` identities, and a live entry is
     never evicted, so an attacker cannot flush other clients' failure history. When the table is full, new clients are
     counted by their wider network (/24 or /48) in a second table of the same size, so one network that fills the first
-    table does not lock everyone else out. When that is full too, new clients are throttled. Limits are read from
-    ``config`` on each call so later configuration changes apply. ``share`` divides the limit, for clients that several
-    throttles count.
+    table does not lock everyone else out. When that is full too, new clients are throttled. A client with an unfinished
+    attempt has a place in its table before anything failed, so that parallel attempts cannot overfill it. Limits are read
+    from ``config`` on each call so later configuration changes apply. ``share`` divides the limit, for clients that
+    several throttles count.
 
     A ``scope`` counts one client's failures separately, for example by route. It must start with a space, which no client
     contains.
@@ -502,8 +503,10 @@ class SecurityFailureThrottle:
         self._networks: OrderedDict[str, tuple[float, int]] = OrderedDict()
         # Start times of unfinished attempts, by the same key that counts failures.
         self._attempts: dict[str, dict[object, float]] = {}
-        self._waiting: dict[str, deque[Future[None]]] = {}
+        self._waiting: dict[str, OrderedDict[Future[None], None]] = {}
         self._places: dict[str, _Place] = {}
+        # How many places use a key. Several clients share the key of their network.
+        self._held: dict[str, int] = {}
 
     @asynccontextmanager
     async def attempt(self, client: str | None, scope: str = "") -> AsyncGenerator[None]:
@@ -523,6 +526,8 @@ class SecurityFailureThrottle:
                 yield  # No room to count failures, so the caller rejects it.
                 return
             place = self._places[client + scope] = _Place(table, key)
+            table.setdefault(key, (time.monotonic(), 0))
+            self._held[key] = self._held.get(key, 0) + 1
         place.attempts += 1
         try:
             await self._wait_for_room(place.key)
@@ -543,21 +548,38 @@ class SecurityFailureThrottle:
             place.attempts -= 1
             if not place.attempts:
                 del self._places[client + scope]
+                self._release(place)
+
+    def _release(self, place: _Place) -> None:
+        """Free the entry of a place that is no longer used, unless failures were counted there."""
+        held = self._held.pop(place.key) - 1
+        if held:
+            self._held[place.key] = held
+        elif place.key in place.table and not place.table[place.key][1]:
+            del place.table[place.key]
 
     async def _wait_for_room(self, key: str) -> None:
         # A backend that calls another protected route of the app in-process must not wait for itself.
         while not self._has_room(key) and _attempting.get().isdisjoint(self._attempts.get(key, ())):
             waiter: Future[None] = Future()
-            self._waiting.setdefault(key, deque()).append(waiter)
+            self._waiting.setdefault(key, OrderedDict())[waiter] = None
             try:
                 async with asyncio.timeout(self._seconds_until_room(key)):
                     await wait_for_future(waiter, cancellable=True)
             except TimeoutError:
-                continue
+                self._stop_waiting(key, waiter)
             except asyncio.CancelledError:
+                self._stop_waiting(key, waiter)
                 if not waiter.cancelled():
                     self._wake(key)
                 raise
+
+    def _stop_waiting(self, key: str, waiter: Future[None]) -> None:
+        waiting = self._waiting.get(key)
+        if waiting is not None:
+            waiting.pop(waiter, None)
+            if not waiting:
+                del self._waiting[key]
 
     @property
     def _limit(self) -> float:
@@ -592,7 +614,7 @@ class SecurityFailureThrottle:
         """Resume the longest-waiting attempt if one may start. It resumes the next in turn."""
         waiting = self._waiting.get(key)
         while waiting and self._has_room(key):
-            waiter = waiting.popleft()
+            waiter, _ = waiting.popitem(last=False)
             if waiter.set_running_or_notify_cancel():
                 waiter.set_result(None)
                 break
@@ -609,9 +631,13 @@ class SecurityFailureThrottle:
         table, key = self._locate(client_key(client), scope)
         if table is None:
             return True
-        start, count = table.get(key, (time.monotonic(), 0))
+        start, count = table.get(key, (0.0, 0))
+        if not count:
+            start = time.monotonic()  # The window starts with the first failure, not with the attempt that led to it.
         count += 1
         table[key] = (start, count)
+        if count == 1:
+            table.move_to_end(key)  # Keep the entries in the order in which their windows end.
         return count > limit
 
     def is_limited(self, client: str | None, scope: str = "") -> bool:
@@ -648,3 +674,5 @@ class SecurityFailureThrottle:
             if now - started < window:
                 break
             table.pop(key)
+            if key in self._held:
+                table[key] = (now, 0)
