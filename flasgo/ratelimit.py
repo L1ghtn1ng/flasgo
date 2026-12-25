@@ -152,16 +152,18 @@ class RateLimiter:
 
     @staticmethod
     def _decide(rule: RateLimitRule, request_times: deque[float], *, now: float) -> RateLimitDecision:
-        # Timestamps are appended in ascending order, so the entries still inside this rule's window form a suffix. Finding
-        # where it starts avoids copying the whole history on every request, including requests that are already denied.
-        first_recent = bisect_right(request_times, now - rule.window_seconds)
-        recent_count = len(request_times) - first_recent
-        if recent_count >= rule.requests:
+        # Timestamps are appended in ascending order, so the entries still inside this rule's window form a suffix. Only the
+        # newest ``rule.requests`` entries can matter. Looking no further back keeps a rule with a low limit cheap on a
+        # shared scope with a long history, because a deque reaches an entry by walking there from the nearest end.
+        cutoff = now - rule.window_seconds
+        total = len(request_times)
+        if total >= rule.requests and request_times[-rule.requests] > cutoff:
             # A shared scope can hold more entries than this rule allows; the request becomes possible once
             # enough of them expire to bring the count below the limit, not when the oldest one expires.
-            blocking = request_times[-rule.requests]
-            retry_after = _seconds_until(blocking + rule.window_seconds, now=now)
+            retry_after = _seconds_until(request_times[-rule.requests] + rule.window_seconds, now=now)
             return RateLimitDecision(allowed=False, limit=rule.requests, remaining=0, reset_after=retry_after, retry_after=retry_after)
+        first_recent = bisect_right(request_times, cutoff, lo=max(0, total - rule.requests))
+        recent_count = total - first_recent
         oldest = request_times[first_recent] if recent_count else now
         return RateLimitDecision(
             allowed=True,

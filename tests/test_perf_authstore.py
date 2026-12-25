@@ -4,6 +4,7 @@ import asyncio
 import math
 import random
 from collections import deque
+from typing import SupportsIndex, override
 
 import pytest
 
@@ -29,6 +30,29 @@ def test_decision_matches_a_full_scan_at_window_boundaries(requests: int, window
     # Repeated timestamps, and entries exactly one window old, which no longer count.
     for history in ([], [10.0], [7.0, 8.0, 8.0, 9.0, 10.0], [0.0, 0.0, 0.0], [9.0, 9.0, 9.0, 9.5, 10.0]):
         assert RateLimiter._decide(rule, deque(history), now=10.0) == _reference_decision(rule, history, now=10.0)
+
+
+class _RecordingDeque(deque[float]):
+    """Remembers how far back entries were read; reaching the middle of a long deque is not free."""
+
+    furthest = 0
+
+    @override
+    def __getitem__(self, index: SupportsIndex) -> float:
+        position = index.__index__()
+        self.furthest = max(self.furthest, -position if position < 0 else len(self) - position)
+        return super().__getitem__(position)
+
+
+@pytest.mark.parametrize("window", [2, 5_000, 20_000])
+def test_a_low_limit_does_not_search_a_long_shared_history(window: int) -> None:
+    rule = RateLimitRule(5, window_seconds=window)
+    history = _RecordingDeque(float(second) for second in range(10_000))
+
+    decision = RateLimiter._decide(rule, history, now=10_000.0)
+
+    assert decision == _reference_decision(rule, list(history), now=10_000.0)
+    assert 0 < history.furthest <= rule.requests
 
 
 def test_shared_scope_decisions_match_a_full_scan(monkeypatch: pytest.MonkeyPatch) -> None:
