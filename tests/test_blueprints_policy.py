@@ -126,7 +126,7 @@ def test_policy_omits_secrets_and_detects_permission_change() -> None:
 
 
 def test_deployment_check_distinguishes_declared_public_routes() -> None:
-    app = Flasgo()
+    app = Flasgo(settings={"SECRET_KEY": "k" * 32})
     app.get("/public", public=True)(lambda: "ok")
     assert deployment_issues(app) == []
     app.get("/implicit")(lambda: "ok")
@@ -134,7 +134,7 @@ def test_deployment_check_distinguishes_declared_public_routes() -> None:
 
 
 def test_cli_policy_snapshot_and_comparison(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    app = Flasgo()
+    app = Flasgo(settings={"SECRET_KEY": "k" * 32})
     app.get("/", public=True)(lambda: "ok")
     monkeypatch.setattr(cli, "load_app", lambda *args, **kwargs: app)
     assert cli.main(["routes", "unused", "--json"]) == 0

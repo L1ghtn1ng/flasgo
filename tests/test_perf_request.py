@@ -32,7 +32,9 @@ def _request(*headers: tuple[bytes, bytes]) -> Request:
         (b"s; s=; s=a=b", ("", "a=b")),
         (b"=s; ;;", ()),
         (b'"s"=1; s="1"', ('"1"',)),
-        (b"\xa0s\x85=1", ("1",)),
+        # Not whitespace to a browser, so this is another cookie than "s", such as one without its __Host- protection.
+        (b"\xa0s\x85=1; \xa0s=2; s\x1f=3", ()),
+        (b"s=\xa01\x85", ("\xa01\x85",)),
     ],
 )
 def test_cookie_values_match_names_exactly_and_keep_duplicates(cookie: bytes, expected: tuple[str, ...]) -> None:
@@ -109,7 +111,7 @@ def test_part_header_limit_is_measured_from_the_part_start(separator: bytes) -> 
 def test_filename_edges_are_stripped_like_repeated_strip_calls() -> None:
     """Spaces and dots are removed from both ends in any mixture, and nothing inside the name changes."""
     for length in range(6):
-        for characters in itertools.product("a. \u3000\x85", repeat=length):
+        for characters in itertools.product("a. \u3000\xa0", repeat=length):
             name = "".join(characters)
             expected, previous = name, None
             while expected != previous:

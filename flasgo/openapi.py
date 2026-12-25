@@ -2,11 +2,10 @@ import inspect
 import re
 import types
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from typing import Annotated, Any, get_args, get_origin
+from typing import Annotated, Any, Union, cast, get_args, get_origin
 
 from .auth import HasScope
 from .params import EndpointPlan, ParameterBinding, binding_wire_name, walk_bindings
-from .ratelimit import endpoint_rate_limits
 from .response import Response
 from .routing import _PARAM_PATTERN, Route
 from .streaming import EventSourceResponse, NDJSONResponse, StreamingResponse
@@ -20,6 +19,7 @@ def build_openapi_spec(
     *,
     routes: list[Route],
     route_auth: Callable[[Route], object],
+    rate_limited: Callable[[Route], bool],
     auth_schemes: Mapping[str, dict[str, Any]],
     title: str,
     version: str,
@@ -48,6 +48,7 @@ def build_openapi_spec(
                 known_operation_ids=operation_ids,
                 registry=registry,
                 route_auth=route_auth,
+                rate_limited=rate_limited,
                 auth_schemes=auth_schemes,
                 csrf_enabled=csrf_enabled,
                 csrf_safe_methods=safe_methods,
@@ -86,6 +87,7 @@ def _build_operation(
     known_operation_ids: set[str],
     registry: SchemaRegistry,
     route_auth: Callable[[Route], object],
+    rate_limited: Callable[[Route], bool],
     auth_schemes: Mapping[str, dict[str, Any]],
     csrf_enabled: bool,
     csrf_safe_methods: Collection[str],
@@ -100,6 +102,7 @@ def _build_operation(
         known_operation_ids (set[str]): Operation IDs already assigned, used to ensure uniqueness.
         registry (SchemaRegistry): Schema registry used to generate component references.
         route_auth (Callable[[Route], object]): Returns the route's authentication configuration, or None if public.
+        rate_limited (Callable[[Route], bool]): Tells whether a route has a rate limit.
         auth_schemes (Mapping[str, dict[str, Any]]): Available OpenAPI security schemes.
         csrf_enabled (bool): Whether CSRF responses should be included for unsafe methods.
         csrf_safe_methods (Collection[str]): Methods exempt from CSRF protection.
@@ -109,7 +112,7 @@ def _build_operation(
     """
     bindings = walk_bindings(plan)
     parameters = _path_parameters(route.raw_path, bindings, registry=registry)
-    parameters.extend(_bound_parameters(bindings, registry=registry))
+    parameters.extend(_bound_parameters(bindings, path=route.raw_path, registry=registry))
 
     operation_id = _operation_id(route, method=method, known_operation_ids=known_operation_ids)
     summary, description = _summary_and_description(route.endpoint.__doc__)
@@ -122,7 +125,7 @@ def _build_operation(
         success = {
             "200": {
                 "description": "Successful Response",
-                "content": _response_content(response_annotation, registry=registry),
+                "content": _response_content(response_annotation, registry=registry, is_model=route.response_model is not None),
             }
         }
     operation: dict[str, Any] = {"operationId": operation_id, "responses": success}
@@ -149,7 +152,7 @@ def _build_operation(
 
     if csrf_enabled and method.upper() not in csrf_safe_methods:
         operation["responses"].setdefault("403", {"description": "Forbidden"})
-    if endpoint_rate_limits(route.endpoint):
+    if rate_limited(route):
         operation["responses"]["429"] = {"description": "Too Many Requests"}
 
     security_name: str | None = None
@@ -169,6 +172,7 @@ def _build_operation(
 def _bound_parameters(
     bindings: tuple[ParameterBinding, ...],
     *,
+    path: str,
     registry: SchemaRegistry,
 ) -> list[dict[str, Any]]:
     parameters: list[dict[str, Any]] = []
@@ -183,7 +187,7 @@ def _bound_parameters(
         if existing is not None:
             if existing["schema"] != schema:
                 raise ValueError(
-                    f"OpenAPI has conflicting schemas for duplicate {binding.source} parameter {name!r} "
+                    f"OpenAPI has conflicting schemas for duplicate {binding.source} parameter {name!r} of {path!r} "
                     "across the endpoint dependency graph."
                 )
             existing["required"] = bool(existing["required"] or binding.required)
@@ -210,31 +214,53 @@ def _request_body(binding: ParameterBinding, *, registry: SchemaRegistry) -> dic
     return {"required": binding.required, "content": content}
 
 
-def _response_content(annotation: object, *, registry: SchemaRegistry) -> dict[str, Any]:
+def _response_content(annotation: object, *, registry: SchemaRegistry, is_model: bool = False) -> dict[str, Any]:
     """
     Map a response annotation to its OpenAPI content definition.
 
     Parameters:
         annotation (object): The response annotation to convert.
         registry (SchemaRegistry): The schema registry used for annotations requiring generated schemas.
+        is_model (bool): Whether the annotation is a route's ``response_model``, which is always sent as JSON.
 
     Returns:
         dict[str, Any]: An OpenAPI content mapping with the appropriate media type and schema.
     """
     if get_origin(annotation) is Annotated:
         annotation = get_args(annotation)[0]
+    if is_model:
+        return {"application/json": {"schema": registry.schema_for(annotation)}}
     annotation = _strip_response_tuple(annotation)
-    stream_types: dict[object, str] = {
+    if get_origin(annotation) in {Union, types.UnionType}:
+        return _union_content([_strip_response_tuple(item) for item in get_args(annotation)], registry=registry)
+    stream_types: dict[type, str] = {
         StreamingResponse: "application/octet-stream",
         EventSourceResponse: "text/event-stream",
         NDJSONResponse: "application/x-ndjson",
     }
-    if annotation in stream_types:
-        return {stream_types[annotation]: {"schema": {"type": "string"}}}
-    if annotation is Response or annotation is str or annotation is bytes:
+    stream_type = next((media_type for item, media_type in stream_types.items() if annotation is item), None)
+    if stream_type is not None:
+        return {stream_type: {"schema": {"type": "string"}}}
+    if annotation is str or annotation is bytes or _is_response(annotation):
         # Matches to_response(), which sends str and bytes bodies as text/plain.
         return {"text/plain": {"schema": {"type": "string"}}}
     return {"application/json": {"schema": registry.schema_for(annotation)}}
+
+
+def _is_response(annotation: object) -> bool:
+    return isinstance(annotation, type) and issubclass(annotation, Response)
+
+
+def _union_content(members: list[object], *, registry: SchemaRegistry) -> dict[str, Any]:
+    """Describe each media type of a union. What a ``Response`` contains is unknown, so it is left out if there is more."""
+    known = [item for item in members if not _is_response(item)]
+    data = [item for item in known if item is not str and item is not bytes]
+    content: dict[str, Any] = {}
+    if any(item is not types.NoneType for item in data):
+        content["application/json"] = {"schema": registry.schema_for(cast(Any, Union)[tuple(data)])}
+    if len(data) < len(known) or not content:
+        content |= _response_content(str, registry=registry)
+    return content
 
 
 def _validation_error_schema(registry: SchemaRegistry) -> dict[str, Any]:

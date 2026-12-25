@@ -2,12 +2,13 @@
 
 import asyncio
 import threading
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, BinaryIO
 
 import pytest
 
-from flasgo import Flasgo, ServerSentEvent, WebSocket, WebSocketDisconnect
+from flasgo import Flasgo, NDJSONResponse, Request, Response, ServerSentEvent, WebSocket, WebSocketDisconnect
 from flasgo import staticfiles as staticfiles_module
 from flasgo.staticfiles import StaticFileResponse
 
@@ -25,9 +26,9 @@ def _track_handles(monkeypatch: pytest.MonkeyPatch) -> tuple[list[BinaryIO], set
         handles.append(original_open(path))
         return handles[-1]
 
-    def tracked_read(handle: BinaryIO) -> bytes:
+    def tracked_read(handle: BinaryIO, limit: int) -> bytes:
         threads.add(threading.get_ident())
-        return original_read(handle)
+        return original_read(handle, limit)
 
     monkeypatch.setattr(staticfiles_module, "_open_static_file", tracked_open)
     monkeypatch.setattr(staticfiles_module, "_read_static_chunk", tracked_read)
@@ -61,7 +62,7 @@ def test_static_handle_is_closed_when_reading_fails(tmp_path: Path, monkeypatch:
     path.write_bytes(b"contents")
     handles, _ = _track_handles(monkeypatch)
 
-    def failing_read(handle: BinaryIO) -> bytes:
+    def failing_read(handle: BinaryIO, limit: int) -> bytes:
         raise OSError("disk failure")
 
     monkeypatch.setattr(staticfiles_module, "_read_static_chunk", failing_read)
@@ -94,6 +95,38 @@ def test_static_handle_is_closed_when_the_client_leaves(
 
     with pytest.raises(ConnectionResetError):
         asyncio.run(StaticFileResponse(path, size, headers={}, content_type="text/plain").send(send))
+    assert [handle.closed for handle in handles] == [True]
+
+
+@pytest.mark.parametrize("size", [3, _CHUNK, _CHUNK + 1])
+@pytest.mark.parametrize("change", [-2, 5])
+def test_file_that_changes_before_the_first_read_keeps_the_announced_length(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int, change: int
+) -> None:
+    path = tmp_path / "asset.bin"
+    path.write_bytes(b"x" * size)
+    original_fstat = staticfiles_module.os.fstat
+
+    def fstat_then_change(descriptor: int) -> Any:
+        stat = original_fstat(descriptor)
+        path.write_bytes(b"x" * (size + change))
+        return stat
+
+    handles, _ = _track_handles(monkeypatch)
+    monkeypatch.setattr(staticfiles_module.os, "fstat", fstat_then_change)
+    sent: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    response = StaticFileResponse(path, size, headers={}, content_type="text/plain")
+    if change < 0:
+        with pytest.raises(RuntimeError, match="became shorter"):
+            asyncio.run(response.send(send))
+        assert not any(message.get("more_body") is False for message in sent)
+    else:
+        asyncio.run(response.send(send))
+        assert sum(len(message.get("body", b"")) for message in sent) == size
     assert [handle.closed for handle in handles] == [True]
 
 
@@ -176,3 +209,56 @@ def test_websocket_json_encoding_is_compact_strict_and_reusable_after_errors() -
         assert sent[-1]["text"] == '{"a":[1,"é"]}'
 
     asyncio.run(check())
+
+
+def test_websocket_json_with_a_lone_surrogate_can_still_be_sent() -> None:
+    async def check() -> None:
+        sent: list[dict[str, Any]] = []
+        websocket = await _connected([], sent)
+        await websocket.send_json({"a": "\ud800"})
+        assert sent[-1]["text"] == '{"a":"?"}'
+
+    asyncio.run(check())
+
+
+def test_stream_items_are_limited_by_the_settings_of_the_application() -> None:
+    app = Flasgo(settings={"MAX_VALIDATION_WORK": 1})
+
+    @app.get("/<int:size>")
+    async def endpoint(size: int) -> NDJSONResponse:
+        async def items() -> AsyncIterator[list[int]]:
+            yield [1] * size
+
+        return NDJSONResponse(items())
+
+    client = app.test_client()
+    assert client.get("/50").json() == [1] * 50
+    with pytest.raises(RuntimeError):
+        client.get("/500")
+
+
+def test_stream_that_was_not_sent_waits_for_cleanup_capacity() -> None:
+    """A hook that replaces a stream leaves it to the end of the request to close it."""
+    waited: list[bool] = []
+
+    class Stream(NDJSONResponse):
+        async def aclose(self) -> None:
+            waited.append(self._waits_for_cleanup)
+            await super().aclose()
+
+    app = Flasgo()
+
+    @app.get("/")
+    async def endpoint() -> Stream:
+        async def items() -> AsyncIterator[int]:
+            yield 1
+
+        return Stream(items())
+
+    @app.after_request
+    async def replace(_request: Request, _response: Response) -> Response:
+        return Response.text("replaced")
+
+    assert app.test_client().get("/").text == "replaced"
+    assert waited
+    assert all(waited)

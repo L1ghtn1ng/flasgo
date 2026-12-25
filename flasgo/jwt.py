@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from ._request import Request
-from .auth import AuthBackend, AuthResult, User, extract_bearer_token, set_auth_backend_openapi_scheme
+from .auth import AuthBackend, AuthResult, User, request_bearer_token, set_auth_backend_openapi_scheme
 
 _RESERVED_CLAIMS = frozenset({"aud", "exp", "iat", "iss", "nbf", "sub"})
 # RFC 6749 section 3.3 scope-token: printable ASCII except space, double quote, and backslash.
@@ -28,7 +28,7 @@ def jwt_backend(
     key = _validate_configuration(jwt, secret, issuer=issuer, audience=audience, leeway=leeway)
 
     async def backend(request: Request) -> AuthResult:
-        token = extract_bearer_token(request.headers.get("authorization"))
+        token = request_bearer_token(request)
         if token is None:
             return AuthResult(user=None, challenge="Bearer")
         try:
@@ -82,7 +82,7 @@ def encode_jwt(
         raise ValueError("JWT subject must not be empty.")
     if expires_in <= 0:
         raise ValueError("JWT expires_in must be greater than 0 seconds.")
-    normalized_scopes = frozenset(str(scope).strip() for scope in scopes)
+    normalized_scopes = frozenset(str(scope).strip() for scope in (scopes.split() if isinstance(scopes, str) else scopes))
     if "" in normalized_scopes:
         raise ValueError("JWT scopes must not contain empty values.")
     if not all(_SCOPE_TOKEN_RE.fullmatch(scope) for scope in normalized_scopes):

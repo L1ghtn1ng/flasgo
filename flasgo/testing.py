@@ -9,11 +9,12 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from http.cookies import Morsel, SimpleCookie
+from http.cookies import Morsel
 from typing import Any, Self, cast
 from urllib.parse import SplitResult, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 from uuid import uuid4
 
+from ._headers import Headers
 from .testing_stream import AsyncTestStream
 from .types import ASGIApp, Message, Scope
 from .websockets import WebSocketDisconnect
@@ -163,7 +164,7 @@ class TestResponse:
     def location(self) -> str | None:
         return self.headers.get("location")
 
-    def json(self) -> object:
+    def json(self) -> Any:
         return json.loads(self.body)
 
 
@@ -679,7 +680,7 @@ class TestClient:
             TestResponse: The application's response.
 
         Raises:
-            RuntimeError: If the application does not send an HTTP response start message.
+            RuntimeError: If the application does not send a complete HTTP response, for example because a stream failed.
         """
         payload, content_type = _encode_request_body(body=body, json=json, data=data, files=files)
 
@@ -721,6 +722,7 @@ class TestClient:
         queue: list[Message] = [{"type": "http.request", "body": payload, "more_body": False}]
         start_message: Message | None = None
         body_chunks: list[bytes] = []
+        complete = False
 
         async def receive() -> Message:
             """
@@ -744,25 +746,30 @@ class TestClient:
             Parameters:
                 message (Message): ASGI response message to process.
             """
-            nonlocal start_message
+            nonlocal start_message, complete
             if stream is not None:
                 await stream.send(message)
             if message["type"] == "http.response.start":
                 start_message = message
-            elif message["type"] == "http.response.body" and stream is None:
-                body_chunks.append(bytes(message.get("body", b"")))
+            elif message["type"] == "http.response.body":
+                complete = not message.get("more_body", False)
+                if stream is None:
+                    body_chunks.append(bytes(message.get("body", b"")))
 
         await self.app(scope, receive, send)
 
         if start_message is None:
             raise RuntimeError("No response start message from application")
+        if stream is None and not complete:  # An AsyncTestStream reports this itself, unless the test left early.
+            # A real server closes the connection here, so the client would see an error rather than a short response.
+            raise RuntimeError("Application ended an incomplete response.")
 
         decoded_headers = _decode_raw_headers(start_message.get("headers", []))
 
         self._update_cookies(decoded_headers.get("set-cookie"))
         return TestResponse(
             status_code=int(start_message["status"]),
-            headers=decoded_headers,
+            headers=Headers(decoded_headers),
             body=b"".join(body_chunks),
         )
 
@@ -812,13 +819,18 @@ class TestClient:
         if not set_cookie_header:
             return
         for raw_cookie in set_cookie_header.split("\n"):
-            cookie = SimpleCookie()
-            cookie.load(raw_cookie)
-            for key, morsel in cookie.items():
-                if morsel.value and not _cookie_expired(morsel):
-                    self._cookies[key] = morsel.value
-                else:
-                    self._cookies.pop(key, None)
+            # Not SimpleCookie.load(), which skips values that browsers accept, such as JSON.
+            pair, *attributes = raw_cookie.split(";")
+            key, _, value = (part.strip() for part in pair.partition("="))
+            morsel: Morsel[str] = Morsel()
+            for attribute in attributes:
+                name, _, setting = (part.strip() for part in attribute.partition("="))
+                if morsel.isReservedKey(name):
+                    morsel[name] = setting
+            if value and not _cookie_expired(morsel):
+                self._cookies[key] = value
+            else:
+                self._cookies.pop(key, None)
 
 
 class _WebSocketTransport:
@@ -844,6 +856,7 @@ class _WebSocketTransport:
         self.accepted_subprotocol: str | None = None
         self.response_headers: dict[str, str] = {}
         self.closed = False
+        self._gone = False
 
     async def start(self) -> None:
         normalized_headers = {"host": "localhost"}
@@ -868,6 +881,8 @@ class _WebSocketTransport:
         async def send(message: Message) -> None:
             if self._outgoing is None:
                 raise RuntimeError("WebSocket test transport is not running.")
+            if self._gone:
+                raise OSError("The client has disconnected.")
             await self._outgoing.put(message)
 
         scope: Scope = {
@@ -932,7 +947,7 @@ class _WebSocketTransport:
             raise RuntimeError("Expected a WebSocket binary message from the application.")
         return value
 
-    async def receive_json(self) -> object:
+    async def receive_json(self) -> Any:
         return json.loads(await self.receive_text())
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
@@ -962,6 +977,10 @@ class _WebSocketTransport:
 
     async def _finish_task(self) -> None:
         if self._task is not None:
+            # A handler may still answer what the client sent before it left. One that only sends learns that the client
+            # has left when a send fails, as on a real server.
+            await asyncio.wait({self._task}, timeout=1)
+            self._gone = self.closed
             await asyncio.wait_for(self._task, timeout=5)
             self._task = None
 
@@ -1001,7 +1020,7 @@ class SyncWebSocketSession:
     def receive_bytes(self) -> bytes:
         return self._client._submit(self._transport.receive_bytes())
 
-    def receive_json(self) -> object:
+    def receive_json(self) -> Any:
         return self._client._submit(self._transport.receive_json())
 
     def close(self, code: int = 1000, reason: str = "") -> None:
@@ -1042,7 +1061,7 @@ class AsyncWebSocketSession:
     async def receive_bytes(self) -> bytes:
         return await self._transport.receive_bytes()
 
-    async def receive_json(self) -> object:
+    async def receive_json(self) -> Any:
         return await self._transport.receive_json()
 
     async def close(self, code: int = 1000, reason: str = "") -> None:

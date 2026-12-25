@@ -4,6 +4,7 @@ The work totals below are fixed numbers on purpose: they are part of what MAX_VA
 """
 
 import math
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
@@ -97,7 +98,8 @@ def test_response_work_size_and_depth_are_unchanged() -> None:
     projected = _project(list[_User], [user, user], budget, 0, memo)
     assert projected == [_PAYLOAD, _PAYLOAD]
     # The repeated user is memoized: it costs no further work, but its expanded size still counts.
-    assert (budget.work, memo.size, memo.deepest) == (30, 31, 4)
+    # Lists and dictionaries of plain values count toward the size only.
+    assert (budget.work, memo.size, memo.deepest) == (23, 31, 4)
 
     for limits in ({"max_work": 30}, {"max_depth": 3}):
         with pytest.raises(ResponseValidationError):
@@ -182,7 +184,7 @@ def test_changing_a_dataclass_definition_takes_effect() -> None:
     assert project_response(model, {}, ValidationBudget()) == {"a": 5}
 
 
-def test_unresolved_forward_reference_is_picked_up_once_defined() -> None:
+def test_unresolved_forward_reference_is_picked_up_once_defined(monkeypatch: pytest.MonkeyPatch) -> None:
     namespace: dict[str, Any] = {"dataclass": dataclass, "__name__": __name__}
     exec("@dataclass\nclass Late:\n    item: Later\n    count: int\n", namespace)  # noqa: S102
     late = namespace["Late"]
@@ -191,14 +193,41 @@ def test_unresolved_forward_reference_is_picked_up_once_defined() -> None:
         (("body", "count"), "type_error"),
     ]
     namespace["Later"] = int
+    # A failed resolution is kept for a second, so that a request with many objects does not repeat it for each of them.
+    later = time.monotonic() + 1
+    monkeypatch.setattr("flasgo.validation.time.monotonic", lambda: later)
     assert validate_value(late, {"item": 1, "count": 2}, location=("body",)) == late(1, 2)
 
 
 def test_collection_annotations_are_still_detected() -> None:
     for annotation in (list[int], set[str], tuple[int, ...], list[int] | None, Annotated[list[int], "x"], Annotated[list[int] | None, "x"]):
         assert is_collection_annotation(annotation)
-    for annotation in (int, str | None, dict[str, int], Annotated[int, "x"], UUID, _Color, list, Any, None):
+    for annotation in (int, str | None, dict[str, int], Annotated[int, "x"], UUID, _Color, Any, None):
         assert not is_collection_annotation(annotation)
+    assert is_collection_annotation(list)
+
+
+type _Page[T] = list[T]
+type _Name = str
+
+
+@dataclass
+class _Listing:
+    page: _Page[int]
+    names: dict[str, _Name]
+    first: _Name | None = None
+
+
+def test_type_aliases_are_not_mistaken_for_ordinary_generics() -> None:
+    """``_Page[int]`` has the same runtime type as ``list[int]``, which the fast paths recognise."""
+    payload = {"page": [1, 2], "names": {"a": "b"}, "first": None}
+    assert validate_value(_Listing, payload, location=("body",)) == _Listing([1, 2], {"a": "b"})
+    assert is_collection_annotation(_Page[int])
+    bad = {"page": [1, "2"], "names": {"a": 1}}
+    assert _codes(lambda: validate_value(_Listing, bad, location=("body",))) == [
+        (("body", "page", 1), "type_error"),
+        (("body", "names", "a"), "type_error"),
+    ]
 
 
 def test_untyped_items_are_passed_through_and_still_limited() -> None:

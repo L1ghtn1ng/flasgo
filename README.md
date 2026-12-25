@@ -47,7 +47,6 @@ import secrets
 from flasgo import Flasgo, Request, Response, redirect
 
 app = Flasgo(
-    static_folder="static",
     settings={
         "DEBUG": True,
         "SECRET_KEY": os.environ.get("FLASGO_SECRET_KEY", secrets.token_urlsafe(32)),
@@ -165,14 +164,92 @@ metrics are enabled, they still increment `http_rejections` and record the HTTP 
 upgrades are rejected before OpenTelemetry tracing, routing, or session storage. The built-in runner is intended for
 local development; configure a production ASGI process explicitly for deployment.
 
+`float("inf")` turns one of these limits off, and so it does for the `WEBSOCKET_MAX_*`, `SECURITY_FAILURE_RATE_LIMIT`, and
+`SSRF_RESOLUTION_TIMEOUT_SECONDS` settings. `SECURITY_FAILURE_WINDOW_SECONDS=float("inf")` does the opposite: failures never
+expire, so a client that reaches the limit stays blocked until the application restarts. To turn that limit off, set
+`SECURITY_FAILURE_RATE_LIMIT=0`. All other numbers must be finite.
+
+## Errors and logs
+
+An exception that no error handler deals with is logged at `ERROR` with its traceback, on the `flasgo` loggers. This covers
+handlers, hooks, dependencies, streams, WebSockets, background tasks, startup, and shutdown. Exception messages can contain
+request data, so treat these logs as sensitive. `LOG_SECURITY_EVENTS=False` turns off request failures as well.
+
+When the application starts, Flasgo gives the `flasgo` logger its own handler and stops passing its records to the root
+logger. To send them to your own log file or service too, add your handler to `logging.getLogger("flasgo")`.
+
+An `after_request` hook can change the response it receives, return a new one, or return nothing to keep it. These hooks run
+for normal responses, including `404` and `405` for unknown routes, but not for responses made from an exception, such as
+`abort()`. Use `@app.errorhandler(HTTPException)` for those. If a handler returns the same `Response` object for several
+requests, return a new one from the hook instead of changing it, or cookies set for one client reach the next.
+
+If a handler raises, its session changes are dropped, also with `abort()`. The one exception is a logout: a session that is
+empty when `abort()` is called is saved. To keep other changes, return a response with an error status instead.
+
+## Sync and async handlers
+
+Route handlers can be `async def` or plain `def`. Flasgo awaits `async def` handlers on the event loop and runs plain
+`def` handlers in a worker thread, so a blocking call such as a synchronous database query does not hold up other
+requests:
+
+```python
+import time
+
+from flasgo import Flasgo
+
+app = Flasgo()
+
+
+@app.get("/report")
+def report():
+    time.sleep(1)  # blocks one worker thread, not the server
+    return {"ready": True}
+```
+
+The same rule applies to dependencies (including the setup and teardown of generator providers), `before_request` and
+`after_request` hooks, error handlers, authentication backends, bearer-token validators, and custom permission
+functions. Rate-limit `key_func` callables and `response_model` projection run on the event loop, so keep key functions
+fast. Never make blocking calls inside `async def` code: it runs on the event loop, and nothing moves it to a thread.
+
+- All sync code in one request runs on the same thread, so `threading.local` data and sqlite3 connections opened by a
+  `def` hook or dependency work in a `def` handler and in teardown. Threads are reused: a later request, possibly of another
+  user, still sees `threading.local` data that you do not clear. Use a `ContextVar` or `request.scope` for data of one request.
+- An `async def` handler runs on another thread than a `def` dependency. A sqlite3 connection refuses that with
+  `sqlite3.ProgrammingError`, and so it does in a `def` handler if it was opened when the application started. Open one
+  connection per request, and in a `def` dependency for `async def` handlers pass `check_same_thread=False`. That is safe as
+  long as the requests do not share it. An `async def` dependency needs that only for `def`
+  handlers.
+- `SYNC_WORKER_THREADS` (default `40`) limits how many requests in one app run sync code at the same time; others wait
+  their turn. A request that is waiting for its body or for an async handler does not count, but it keeps its thread, so
+  a process can have more threads than this limit. A request with an open sync generator dependency continues without
+  waiting again, so it can always release what it holds.
+- A sync generator dependency keeps its thread until teardown. For long-lived streams, prefer an async generator.
+- Sync code may run at the same time as other requests. Protect module-level state with a lock.
+- The `request`, `session`, and `current_user` globals work in sync code, and context variables set in sync code are
+  visible in async code and the other way round. A `ContextVar` token can be reset only by the same kind of code that
+  created it: a token from a sync hook cannot be reset in an async one.
+- Code in a worker thread has no running event loop. Use `async def` for handlers that call `asyncio.create_task()` or
+  `asyncio.get_running_loop()`.
+- A dependency class is constructed in a worker thread, even if its instances have an `async def __call__`.
+- A thread cannot be interrupted. When a request is cancelled, Flasgo waits for a sync call that already started before
+  closing the request's dependencies, so give blocking calls their own timeouts.
+- Moving a call to a thread costs about 0.1 ms, so a trivial `def` handler takes noticeably longer than the same handler
+  with `async def`. Prefer `async def` for handlers that do not block.
+
 ## WebSockets, lifespan, and background tasks
 
 WebSocket routes use the same path converters, authorization decorators, and `@app.ratelimit(...)` rules as HTTP
 routes. Flasgo checks the `Host` and exact `Origin` before acceptance (`WEBSOCKET_ENFORCE_ORIGIN`), rejects missing
 origins by default, limits messages to 64 KiB (`WEBSOCKET_MAX_MESSAGE_BYTES`) and 120 messages per minute per
 connection (`WEBSOCKET_MAX_MESSAGES_PER_MINUTE`), and never writes modified sessions back through a
-WebSocket handshake. Host, Origin, and default per-IP route limits are enforced before session storage or an
+WebSocket handshake. If the server cannot take a message within 20 seconds (`WEBSOCKET_SEND_TIMEOUT_SECONDS`), the client counts
+as disconnected, so it cannot hold up a broadcast for longer; `float("inf")` lifts that limit. Usually this means that the client
+does not read and the buffers are full: a message that was sent has not necessarily been read. Host, Origin, and default per-IP route limits are enforced before session storage or an
 authentication backend is accessed.
+
+`before_request` and `after_request` hooks do not run for WebSockets, so a login check in a hook does not protect them. Use
+`authorize()` on the route. Before `accept()`, `abort(404)` or `await websocket.deny(404, "No such room")` refuses the
+connection with that status.
 
 ```python
 from collections.abc import AsyncGenerator
@@ -244,7 +321,14 @@ export FLASGO_SECRET_KEY="$(openssl rand -hex 32)"
 uv run uvicorn app:app --host 0.0.0.0 --port 8000 --workers 4
 ```
 
-Put a reverse proxy/load balancer in front (Caddy, Cloudflare, etc.) for TLS termination and network controls.
+Put a reverse proxy/load balancer in front (Caddy, Cloudflare, etc.) for TLS termination and network controls. Uvicorn
+trusts the forwarded headers only of a proxy on the same machine. If yours runs on another host or in another container, name
+its address, for example `--forwarded-allow-ips=10.0.0.5`. Without it, Flasgo sees every request as plain HTTP from the
+proxy: browser form posts fail with `403` (`csrf-check-failed` with `outcome=origin` in the log), and all visitors share
+one rate limit. Never trust `*` if clients can reach the application directly.
+
+Always set `SECRET_KEY`. A key given as `bytes` is used as its text form, `str(key)`. Without a key each process creates its own, so sessions end at every restart and fail with several
+workers. `flasgo check --deploy` reports this, and settings that look misspelled.
 
 ## Cross-origin browser APIs
 
@@ -318,9 +402,29 @@ unsupported; enforce public-to-private network boundaries at a trusted proxy or 
 - Bounded validation depth, work, and returned issue counts.
 - Per-client throttling for repeated security failures (`429`), on by default at 50 failures per 60 seconds
   (`SECURITY_FAILURE_RATE_LIMIT` / `SECURITY_FAILURE_WINDOW_SECONDS`; set the limit to `0` to disable it).
+  Parallel authentication attempts from one client wait when the unfinished ones could use up its remaining failures.
+  An IPv6 client is counted by its /64 network. If 10,000 clients are being tracked, new ones are counted by their wider
+  network (/24 or /48) instead, and if 10,000 networks are being tracked too, new clients get `429`.
+  Failures that the browser marks as coming from another site or subdomain (`Sec-Fetch-Site: cross-site` or `same-site`) are
+  counted separately, with half the limit, so they do not lock visitors out of pages they open by typing the address or
+  from your own pages. For requests that follow a link from elsewhere, failures without a credential are counted separately
+  from those with one, and a permission denied to a user that an authentication backend has identified counts only against
+  that user and route.
+  A website that a visitor has open can still make such links answer `429` for up to a minute in these cases: the route denies the
+  visitor anyway; the visitor is about to sign in and already has a session or another cookie of your application, which can affect the
+  return from an external login page; or a permission function identifies users without an authentication backend. Opening
+  the address directly works. Front ends listed by exact origin in the route's `CORSConfig` or in
+  `WEBSOCKET_ALLOWED_ORIGINS` count like your own pages; others share the limits for requests from elsewhere. Browsers
+  send the header only to HTTPS sites and `localhost`.
   Host-header and CSRF failures, which another site can trigger from a visitor's browser, use a separate bucket that
   throttles only further failing requests, so they cannot lock a client out of authentication. Denied requests to
   `authorize()` routes, including ones sent without credentials, still count toward the authentication bucket.
+  If an authentication backend raises, the client gets `500` and the error counts as a failed login, because it may be how
+  the backend reacts to a wrong credential. Connection errors and timeouts do not count, directly or as the cause of
+  another error (`raise ... from`), so an outage does not lock out valid clients. In a permission check this applies only to
+  users that the backend has authenticated, because a client can cause a timeout itself. Errors that a client can cause always
+  count: a request body that does not arrive in time, and an outbound URL that the SSRF guard refuses, also because its host
+  cannot be resolved. If a library reports outages differently, catch its error and raise `ConnectionError`.
 - Per-route rate limiting with `@app.ratelimit(...)` / `@rate_limit(...)`, using the ASGI client IP by default.
 - Fail-closed rate-limit key capacity that preserves active quota accounting rather than evicting it under churn.
 - Failed metrics-endpoint authentication is throttled like every other security failure.
@@ -335,7 +439,7 @@ These defaults are intended to help teams avoid common OWASP Top 10 2025 failure
 
 ## Rate limiting
 
-Use `@app.ratelimit(requests, per=seconds)` on any route that needs abuse protection. Flasgo uses an in-process sliding-window counter keyed by the direct ASGI client IP address by default, returns `429 Too Many Requests` without running the endpoint body, and includes `Retry-After`, `RateLimit-*`, and `X-RateLimit-*` headers so clients know when to retry.
+Use `@app.ratelimit(requests, per=seconds)` on any route that needs abuse protection. Flasgo uses an in-process sliding-window counter keyed by the direct ASGI client IP address by default (the /64 network for IPv6 clients), returns `429 Too Many Requests` without running the endpoint body, and includes `Retry-After`, `RateLimit-*`, and `X-RateLimit-*` headers so clients know when to retry.
 
 ```python
 from flasgo import Flasgo, rate_limit
@@ -361,7 +465,9 @@ def report_summary():
     return {"summary": []}
 ```
 
-Routes with the same `scope` share one quota, which is useful when several endpoints perform the same expensive operation. For authenticated APIs, pass a `key_func` to limit by a stable user or API-key identity instead of only by IP:
+Each scope tracks up to 10,000 clients (`RateLimiter(max_keys=...)`) without affecting other scopes. While it is full, new clients are counted by their wider network (/24 or /48) instead, so that one large network cannot shut everyone else out. Those requests still count for the client once there is room again. New clients are refused if 10,000 networks are tracked too, or if a `key_func` names the client. A limit above the route decorator, on a `functools.wraps` wrapper that has no route of its own, applies to the route decorator directly below that wrapper.
+
+Routes with the same `scope` share one quota, also when their windows differ, which is useful when several endpoints perform the same expensive operation. For authenticated APIs, pass a `key_func` to limit by a stable user or API-key identity instead of only by IP:
 
 ```python
 @app.get("/me")
@@ -432,11 +538,42 @@ run their teardown after the request; `Depends(provider, scope="function")` tear
 and a request-scoped provider cannot depend on a function-scoped one.
 Declare providers at module scope when using postponed annotations so Python can resolve their names.
 
+Some routes are rejected with `TypeError` when they are registered:
+
+- A parameter whose annotation cannot be resolved, because it could hide a dependency such as a permission check. This
+  includes classes from libraries that import names only for type checking, such as `sqlalchemy.orm.Session`: write a
+  function that creates the object and use that as the provider. The only exception is `request: Request`, whose type may be
+  imported only for type checking, under that name.
+- A parameter that is annotated with two different dependencies, for example by a decorator that sets `__signature__`. A
+  decorator can add a dependency this way, but it cannot remove one. Flasgo compares functions, their arguments, and the
+  plain values they hold, so do not rely on this for dependencies that differ only in other ways.
+- A `Depends()` that nothing would run, because a decorator's `__signature__` leaves the parameter out, or because it is on an
+  attribute of a class whose constructor does not take it. Such a class usually lacks `@dataclass`. The same applies to the class
+  of a view, if the route is one of its methods: Flasgo does not fill in attributes of objects that exist already.
+- A WebSocket handler that uses `Depends()`, which is supported for HTTP routes only.
+- A required parameter or model field whose type cannot be read from a request, such as `Decimal` or a `TypedDict`.
+
+`authorize()` protects endpoints, not dependencies: `Depends()` only calls the function. If a dependency has `authorize()`,
+each endpoint that uses it must require the same permissions with the same backend, itself or through its blueprint. Permission
+objects are the same if they have the same type and values. If Flasgo cannot tell, use one object in both places.
+Otherwise the application does not start, and `flasgo check` names the route. Move `authorize()` to the endpoint, or raise
+`abort(403)` in the dependency. For the same reason, `authorize()` on a hook, error handler, authentication backend, or permission
+stops the application from starting. To protect a group of routes, use `Blueprint(permissions=[...])`.
+
+A keyword argument that `functools.partial` binds, as in `Depends(partial(require_role, role="admin"))`, is fixed: clients
+cannot set it, even if the parameter is marked with `Query()` or `Header()`. A `Depends()` on such a parameter still runs, and its
+result replaces the bound value. The same applies to a `functools.wraps` wrapper around the partial, unless it sets its own
+`__signature__`. For the endpoint itself, a parameter in the route's own path takes precedence.
+
 Validation uses shared per-request budgets controlled by `MAX_VALIDATION_DEPTH`, `MAX_VALIDATION_WORK`, and
 `MAX_VALIDATION_ISSUES`. When a limit is reached, Flasgo stops further recursive or union evaluation and returns one
 bounded `validation_limit` or `too_many_errors` issue without reflecting rejected values. Field locations are
 sanitized (printable ASCII, length-capped) because object keys are attacker-controlled; still treat them as data,
-not markup. Non-finite floats (`NaN`, `Infinity`) are rejected on input and never emitted in JSON responses.
+not markup. Non-finite floats (`NaN`, `Infinity`, `1e999`) are rejected on input, also in untyped JSON, and never emitted in
+JSON responses. JSON nested more than 128 levels deep, or more than `MAX_VALIDATION_DEPTH` if that is higher, is rejected with
+`400`. Responses with a `response_model` and stream items may contain 100 times as many values and nest four times as deep as
+typed input, so that data one client sent does not fail the responses to others. An event or line longer than
+`max_chunk_bytes` is sent in several chunks.
 
 When a handler returns a dataclass instance, Flasgo recursively converts nested dataclasses to JSON and omits every
 underscore-prefixed dataclass field before conversion. Ordinary mapping keys are application data and are not filtered.
@@ -446,10 +583,14 @@ at route registration or stream construction.
 The same per-route endpoint plan drives runtime binding and OpenAPI generation, so request models, aliases, validation
 responses, and dependency-provided query fields stay aligned. Duplicate wire parameters merge requiredness when their
 schemas agree; conflicting schemas are rejected instead of producing an inaccurate contract.
-Literal routes and narrower converters take precedence over broader matches. Intersecting HTTP routes with equal
+Literal routes take precedence over routes with parameters. Routes that differ only in a converter, such as
+`/users/<int:id>` and `/users/<name>`, are rejected, because an API document cannot tell them apart. Intersecting HTTP routes with equal
 specificity and overlapping methods are rejected, as are intersecting WebSocket routes with equal specificity.
 This includes differently shaped patterns such as `/<path:value>/bar` and `/foo/<path:value>`, so registration order
 cannot choose between tied handlers. Equivalent patterns must reuse parameter names across disjoint HTTP methods.
+
+Plain `def` handlers cannot await `request.json()`. Declare the body instead: `data: Annotated[dict[str, Any], Body()]` accepts any
+JSON object. A model, dictionary, or uploaded file without a marker is rejected at registration.
 
 ## Developer commands
 
@@ -640,6 +781,7 @@ Flasgo keeps each framework concern in a small module so new contributors can ch
 - `flasgo/ratelimit.py`: route decorator metadata and the in-process sliding-window limiter.
 - `flasgo/stores.py`, `flasgo/redis_ratelimit.py`, and `flasgo/server_sessions.py`: shared storage, Redis-backed rate
   limiting, and server-side sessions.
+- `flasgo/_threads.py`: worker threads that run sync handlers, dependencies, hooks, and auth code.
 - `flasgo/auth.py`: users, auth backends, permissions, and bearer-token helpers.
 - `flasgo/_session.py`: signed session serialization. `flasgo/request.py` and `flasgo/session.py` only re-export
   their public names so `from flasgo.request import Request` keeps working.
@@ -701,8 +843,11 @@ Flasgo provides the following opt-in APIs. The website guides cover
 [shared storage](https://flasgo.dev/guides/shared-storage/), including defaults, migration behavior, and testing.
 
 - `Blueprint`: reusable HTTP route groups with nested prefixes, namespaced endpoints, additive permissions,
-  shared dependencies, and atomic registration through `Flasgo.register_blueprint`.
-- `url_for` and `Flasgo.url_for`: validated relative URL generation, also available in configured Jinja templates.
+  shared dependencies, and atomic registration through `Flasgo.register_blueprint`. In a blueprint with `backend=...`, every
+  route needs a permission, from `permissions=[...]` or `authorize()`, or `public=True`. Registration fails otherwise,
+  because a backend alone protects nothing. A nested blueprint with permissions of its own needs its own `backend=...` too.
+- `url_for` and `Flasgo.url_for`: validated relative URL generation, also available in configured Jinja templates. If several
+  applications share a `JinjaTemplates` object, the one that handles the request or renders the template is used.
 - `Flasgo.policy_snapshot`, `flasgo routes --policy/--json`, and `flasgo check --deploy/--against/--json`:
   inspect framework policy and review changes in CI without exporting secrets. Save baselines atomically with
   `flasgo routes app.py --json --output policy.json` (`-o`); this keeps app import output out of the snapshot.
@@ -732,6 +877,9 @@ app = Flasgo()
 def inspect():
     return jsonify({"method": request.method, "path": request.path})
 ```
+
+`current_user` is anonymous on routes without `authorize()`, and in `before_request` hooks, because nothing has checked the
+credentials yet. To show who is logged in on a public page, use `@app.authorize(AllowAny())` with your backend.
 
 ## Templating
 
@@ -766,6 +914,9 @@ If you only need the rendered string, use the app helper:
 ```python
 html = app.render_template("home.html", {"title": "Welcome"})
 ```
+
+Returned text is sent as `text/plain`. Use `Response.html(html)` to send it as a page. With `DEBUG=True`, changed templates
+are loaded again without a restart.
 
 For templates configured with `enable_async=True`, use `await app.render_template_async(...)` or
 `await app.templates.render_async(...)` inside an async handler. Synchronous rendering remains supported outside a
@@ -819,8 +970,12 @@ app.configure_static("assets", url_path="/assets", cache_max_age=86400)
 Both default to `url_path="/static"` and a one-hour `cache_max_age`; `url_path="/"` serves the directory at the site
 root. Static responses use safe path normalization, block dotfiles and directory escapes, and include `ETag` and
 `Last-Modified` headers; a matching `If-None-Match` returns `304` (`If-Modified-Since` is not evaluated). `GET` bodies stream in bounded 64 KiB chunks through worker threads;
-`HEAD` returns the same metadata without opening or reading the file. Publicly cacheable responses do not emit
-framework-managed CSRF or session cookies.
+`HEAD` returns the same metadata without the content. Text files get `charset=utf-8` if they are UTF-8, name no other encoding
+themselves, and are not larger than 1 MiB. To find out, Flasgo reads such a file at the first request for each version of it,
+also for `HEAD`; it does not open files for `HEAD` otherwise. Publicly cacheable responses do not emit
+framework-managed CSRF or session cookies. If a handler changes the session and returns such a response, the change is
+dropped and logged as `session-change-dropped`. Clearing the session is the exception: the response is then sent as
+private, so that a logout takes effect.
 
 ## Testing
 
@@ -905,6 +1060,16 @@ Auth behavior:
 - Unauthenticated requests are denied with `401 Unauthorized`.
 - Authenticated requests without permission are denied with `403 Forbidden`.
 - `405 Method Not Allowed` responses include an `Allow` header so clients can retry with a supported method.
+- `authorize()` also protects routes served by a bound method, a `functools.partial`, or a callable object, also if a
+  partial is bound again. It can be applied to the function, the method, `__call__`, the partial, or the class, above or
+  below `@classmethod`, `@staticmethod`, and `@dataclass`. Authorize static methods themselves, because a static method
+  does not know its class.
+- `authorize()` counts for the application it belongs to. If you register a blueprint on two applications, authorize its
+  routes with both, or put all permissions on the blueprint. Otherwise the second application does not start, unless the
+  route is registered with `public=True`.
+- Applying `authorize()` more than once to an endpoint adds up: every permission must pass. All calls must name the same
+  backend. If a `functools.wraps` wrapper has a route of its own, its permissions apply to that route only, unless the
+  wrapped endpoint has none.
 - `HasScope(...)` permissions are emitted as sorted OpenAPI security scopes (or roles for non-OAuth schemes).
 
 Custom backends can declare a local OpenAPI 3.2 Security Scheme Object at registration. The metadata describes the
@@ -980,10 +1145,14 @@ app = Flasgo(
 target = app.resolve_outbound_url("https://api.example.com/data")
 ```
 
-Inside async handlers, use `await app.aresolve_outbound_url(url)` instead: it resolves DNS on the event loop's
-async resolver bounded by `SSRF_RESOLUTION_TIMEOUT_SECONDS` (5s default, fails closed on timeout) so a slow or
-hostile DNS server cannot stall other connections. The synchronous variant blocks the calling thread during
-resolution.
+Inside async handlers, use `await app.aresolve_outbound_url(url)` instead. It resolves DNS in separate threads, bounded
+by `SSRF_RESOLUTION_TIMEOUT_SECONDS` (5s default, fails closed on timeout), so slow lookups do not hold up the event loop,
+static files, or other requests. The synchronous variant blocks the calling thread during resolution.
+
+The system resolver cannot be cancelled, so a lookup that timed out keeps running until the resolver gives up. Each app
+runs at most 64 lookups at once, and further ones wait within the same timeout. A client that sends many slow hostnames
+can therefore still delay other outbound lookups: rate-limit routes that accept URLs, and lower the resolver's own
+timeout where you can (for example `options timeout:2 attempts:1` in `/etc/resolv.conf`).
 
 By default (`SSRF_ENABLED=True`), Flasgo blocks unsafe schemes, embedded credentials (unless
 `SSRF_ALLOW_USERINFO=True`), localhost/private network targets, and unresolved hosts. Setting

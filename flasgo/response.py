@@ -1,11 +1,18 @@
+import copy
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import InitVar, dataclass, field, is_dataclass
+from datetime import date
+from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self, override
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
+from urllib.parse import quote, urlsplit, urlunsplit
+from uuid import UUID
 
+from ._headers import Headers
+from ._hostnames import idna_encode
+from .exceptions import HTTPException
 from .types import Send
 
 if TYPE_CHECKING:
@@ -14,75 +21,18 @@ if TYPE_CHECKING:
     from .background import BackgroundTasks
     from .templating import JinjaTemplates
 
-type Headers = Mapping[str, str]
+type HeaderInput = Mapping[str, str]
 # RFC 9110 token: header names, method names, and cookie/header wire names.
 HTTP_TOKEN_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
-# Single character classes, so searching is linear. Every header of every response is checked against these.
-_HEADER_VALUE_CONTROL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")  # every C0 control except HTAB, plus DEL
+# Latin-1 text without control characters. Header values may also contain tabs. Every response checks all of its headers, so
+# these patterns do it without a Python-level loop.
+_COOKIE_TEXT_RE = re.compile(r"[\x20-\x7e\x80-\xff]*")
+_HEADER_TEXT_RE = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
-class ResponseHeaders(dict[str, str]):
-    """Response header mapping that stores names lowercased.
-
-    HTTP header names are case-insensitive, so ``headers["Content-Type"] = ...`` must replace the
-    existing ``content-type`` entry rather than emit a second, conflicting header.
-    """
-
-    __slots__ = ()
-
-    def __init__(self, data: Mapping[str, str] | Iterable[tuple[str, str]] = (), /) -> None:
-        super().__init__()
-        self.update(data)
-
-    @override
-    def __setitem__(self, key: str, value: str) -> None:
-        super().__setitem__(key.lower(), value)
-
-    @override
-    def __getitem__(self, key: str) -> str:
-        return super().__getitem__(key.lower())
-
-    @override
-    def __delitem__(self, key: str) -> None:
-        super().__delitem__(key.lower())
-
-    @override
-    def __contains__(self, key: object) -> bool:
-        return isinstance(key, str) and super().__contains__(key.lower())
-
-    @override
-    def __ior__(self, other: Any, /) -> Self:
-        self.update(other)
-        return self
-
-    @override
-    def __or__(self, other: Any, /) -> ResponseHeaders:
-        merged = ResponseHeaders(self)
-        merged.update(other)
-        return merged
-
-    @override
-    def get(self, key: str, default: Any = None, /) -> Any:  # ty: ignore[incompatible-method-override]
-        return super().get(key.lower(), default)
-
-    @override
-    def pop(self, key: str, /, *default: Any) -> Any:  # ty: ignore[incompatible-method-override]
-        return super().pop(key.lower(), *default)
-
-    @override
-    def setdefault(self, key: str, default: str, /) -> str:
-        return super().setdefault(key.lower(), default)
-
-    @override
-    def update(self, other: Any = (), /, **kwargs: str) -> None:
-        items: Iterable[tuple[str, str]] = other.items() if isinstance(other, Mapping) else other
-        for key, value in [*items, *kwargs.items()]:
-            self[key] = value
-
-    @override
-    def copy(self) -> ResponseHeaders:
-        return ResponseHeaders(self)
+# The name under which the response side has always exposed the shared header mapping.
+ResponseHeaders = Headers
 
 
 class DataclassResponse(Protocol):
@@ -115,8 +65,9 @@ class Response:
         self.prepare()
 
     def prepare(self) -> None:
-        if not 100 <= self.status_code <= 599:
-            raise ValueError("HTTP response status codes must be between 100 and 599.")
+        if not 200 <= self.status_code <= 599:
+            # After a status below 200, clients keep waiting for the real response.
+            raise ValueError("HTTP response status codes must be between 200 and 599.")
         if not isinstance(self.headers, ResponseHeaders):
             # Callers may replace the mapping wholesale; re-normalize so mixed-case names cannot duplicate.
             self.headers = ResponseHeaders(self.headers)
@@ -128,9 +79,13 @@ class Response:
             self.headers.pop("content-type", None)
         else:
             self.headers["content-length"] = str(len(self.body))
+        for name, value in self.headers.items():
+            # Servers refuse such a value after the handler has finished, and it may come from the client.
+            if value and isinstance(value, str) and (value[0] in " \t" or value[-1] in " \t"):
+                self.headers[name] = value.strip(" \t")
         if not _all_headers_plain(self.headers):
-            for key, value in self.headers.items():
-                _validate_header(key, value)
+            for name, value in self.headers.items():
+                _validate_header(name, value)
         for cookie in self.cookies:
             _validate_set_cookie(cookie)
 
@@ -154,7 +109,7 @@ class Response:
         value: str,
         *,
         status_code: int = 200,
-        headers: Headers | None = None,
+        headers: HeaderInput | None = None,
         background: BackgroundTasks | None = None,
     ) -> Response:
         return cls(
@@ -171,7 +126,7 @@ class Response:
         value: str,
         *,
         status_code: int = 200,
-        headers: Headers | None = None,
+        headers: HeaderInput | None = None,
         background: BackgroundTasks | None = None,
     ) -> Response:
         return cls(
@@ -191,7 +146,7 @@ class Response:
         template_dirs: str | Path | Sequence[str | Path] | None = None,
         context: Mapping[str, Any] | None = None,
         status_code: int = 200,
-        headers: Headers | None = None,
+        headers: HeaderInput | None = None,
         background: BackgroundTasks | None = None,
     ) -> Response:
         from .templating import JinjaTemplates
@@ -213,12 +168,13 @@ class Response:
         value: Any,
         *,
         status_code: int = 200,
-        headers: Headers | None = None,
+        headers: HeaderInput | None = None,
         background: BackgroundTasks | None = None,
     ) -> Response:
-        payload = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=_json_default).encode("utf-8")
+        text = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=_json_default)
         return cls(
-            body=payload,
+            # A lone surrogate cannot be encoded. Replacing it keeps one bad stored value from failing the response.
+            body=text.encode("utf-8", "replace"),
             status_code=status_code,
             headers=dict(headers or {}),
             content_type="application/json",
@@ -231,17 +187,18 @@ class Response:
         location: str,
         *,
         status_code: int = 302,
-        headers: Headers | None = None,
+        headers: HeaderInput | None = None,
         background: BackgroundTasks | None = None,
     ) -> Response:
         """Return a redirect response for ``location``.
 
-        The target is not validated beyond header safety. Never pass
+        Non-ASCII text is percent-encoded. The target is not validated
+        beyond header safety. Never pass
         request-controlled input (for example a ``next`` query parameter)
         without checking it first; see :func:`is_safe_redirect_target`.
         """
 
-        response_headers = {"location": location}
+        response_headers = {"location": _ascii_location(location)}
         if headers:
             response_headers.update(headers)
         return cls(
@@ -324,12 +281,57 @@ ResponseValue = Response | DataclassResponse | str | bytes | Mapping[str, Any] |
 
 
 def _json_default(value: object) -> object:
-    """Serialize dataclass instances nested in JSON containers the same way a bare dataclass return value is."""
-    if is_dataclass(value) and not isinstance(value, type):
+    """Serialize values nested in JSON containers the same way as in a dataclass."""
+    if isinstance(value, (UUID, date, Enum, set, frozenset)) or (is_dataclass(value) and not isinstance(value, type)):
         from .validation import to_jsonable
 
         return to_jsonable(value)
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def copy_response(response: Response) -> Response:
+    """Return a copy whose status, headers, and cookies can be changed for one request.
+
+    An application may return the same object for several requests. Changing it would send one client's session cookie to
+    the next. Streams and other classes with their own ``send`` keep state on the object, so they are returned as they are.
+    """
+    if type(response).send is not Response.send:
+        return response
+    copied = copy.copy(response)
+    copied.headers = ResponseHeaders(response.headers)
+    copied.cookies = list(response.cookies)
+    return copied
+
+
+def _ascii_location(location: str) -> str:
+    """Percent-encode non-ASCII text in a redirect target, as browsers do. Existing escapes and ASCII text are kept."""
+    if location.isascii():
+        return location
+    try:
+        parts = urlsplit(location)
+        host = parts.hostname
+        if host is not None and not host.isascii():
+            encoded = idna_encode(host)
+            # Python's codec maps some characters as browsers no longer do: "straße.de" becomes "strasse.de", which is
+            # another site. Those names are percent-encoded below, which browsers accept in a host.
+            if encoded.encode("ascii").decode("idna") == host:
+                credentials, separator, _host = parts.netloc.rpartition("@")
+                port = "" if parts.port is None else f":{parts.port}"
+                location = urlunsplit(parts._replace(netloc=f"{credentials}{separator}{encoded}{port}"))
+    except ValueError:  # Not a valid URL or hostname; encode the text as it is.
+        pass
+    return re.sub(r"[^\x00-\x7f]+", lambda match: quote(match[0], errors="replace"), location)
+
+
+def returned_status(value: object) -> int | None:
+    """Return the status of a response, or of an HTTP error, that a function returned, or ``None`` for any other value."""
+    if isinstance(value, Response | HTTPException):
+        return value.status_code
+    if isinstance(value, tuple) and len(value) in {2, 3} and isinstance(value[1], int | str):
+        # As text or an ``HTTPStatus`` too, which to_response() accepts as well.
+        status = str(int(value[1])) if isinstance(value[1], int) else value[1]
+        return int(status) if re.fullmatch("[1-5][0-9]{2}", status) else None
+    return None
 
 
 def to_response(value: ResponseValue) -> Response:
@@ -337,6 +339,8 @@ def to_response(value: ResponseValue) -> Response:
 
     if isinstance(value, Response):
         return value
+    if isinstance(value, HTTPException):
+        raise value  # Returned by mistake: as data it would be sent with status 200.
     if value is None:
         return Response(
             body=b"",
@@ -373,6 +377,9 @@ def _tuple_to_response(
     headers: object | None,
 ) -> Response:
     response = to_response(body if body is not None else b"")
+    if response is body:
+        # The application may return the same object again without this status and these headers.
+        response = copy_response(response)
     if not isinstance(status_code, int | str):
         raise TypeError("Response tuple status must be an integer status code.")
     response.status_code = int(status_code)
@@ -387,7 +394,7 @@ def _tuple_to_response(
 
 
 def _all_headers_plain(headers: ResponseHeaders) -> bool:
-    """Return whether every name is a token and every value is printable ASCII, which any header may contain.
+    """Return whether every name is a token and every value is text that any header, even ``Set-Cookie``, may contain.
 
     Headers can change between ``prepare`` calls, so each call checks all of them; joining them first makes that cheap.
     ``False`` does not mean invalid: :func:`_validate_header` then decides header by header, and raises the error.
@@ -398,7 +405,7 @@ def _all_headers_plain(headers: ResponseHeaders) -> bool:
     try:
         values = "".join([value for _, value in items])
         # Joining would hide an empty name, so that is checked separately.
-        return values.isascii() and values.isprintable() and "" not in names and HTTP_TOKEN_RE.fullmatch("".join(names)) is not None
+        return "" not in names and HTTP_TOKEN_RE.fullmatch("".join(names)) is not None and _COOKIE_TEXT_RE.fullmatch(values) is not None
     except TypeError:  # A non-string name or value.
         return False
 
@@ -409,27 +416,23 @@ def _validate_header(name: str, value: str) -> None:
         # The token pattern is ASCII-only and excludes CR, LF, and NUL.
         msg = f"Invalid header name: {name!r}"
         raise ValueError(msg)
-    if _HEADER_VALUE_CONTROL_RE.search(value):
+    if not isinstance(value, str):
+        raise TypeError(f"Header {name!r} must be a string, not {type(value).__name__}.")
+    if not _HEADER_TEXT_RE.fullmatch(value):
         # Reject every control character except HTAB here, rather than letting the server fail mid-response.
-        msg = f"Invalid header value for {name!r}"
-        raise ValueError(msg)
-    try:
-        value.encode("latin-1")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"HTTP header {name!r} is not Latin-1 encodable.") from exc
+        if _CONTROL_RE.search(value.replace("\t", "")):
+            raise ValueError(f"Invalid header value for {name!r}")
+        raise ValueError(f"HTTP header {name!r} is not Latin-1 encodable.")
     if name.lower() == "set-cookie":
         _validate_set_cookie(value)
 
 
 def _validate_set_cookie(value: str) -> None:
     """Reject C0 controls, DEL, and unencodable values before cookie emission."""
-    if _CONTROL_RE.search(value):
-        msg = "Invalid Set-Cookie value."
-        raise ValueError(msg)
-    try:
-        value.encode("latin-1")
-    except UnicodeEncodeError as exc:
-        raise ValueError("Set-Cookie values must be Latin-1 encodable.") from exc
+    if not _COOKIE_TEXT_RE.fullmatch(value):
+        if _CONTROL_RE.search(value):
+            raise ValueError("Invalid Set-Cookie value.")
+        raise ValueError("Set-Cookie values must be Latin-1 encodable.")
 
 
 def is_safe_redirect_target(location: str) -> bool:
@@ -437,12 +440,14 @@ def is_safe_redirect_target(location: str) -> bool:
 
     Accepts paths such as ``/dashboard`` or ``?page=2`` and rejects malformed or
     absolute URLs, scheme-relative URLs (``//host``), browser-normalized backslash
-    authority forms, non-HTTP schemes (``javascript:``), and control characters.
+    authority forms, non-HTTP schemes (``javascript:``), surrounding whitespace, and
+    control characters.
     Use it before passing request-controlled input (such as a ``next`` parameter)
     to :func:`redirect`/:meth:`Response.redirect`.
     """
 
-    if not location or any(ord(char) < 0x20 or ord(char) == 0x7F for char in location):
+    # urlsplit() ignores surrounding whitespace, as browsers do, so the prefix check below must not see any either.
+    if not location or location != location.strip() or _CONTROL_RE.search(location):
         return False
     normalized = location.replace("\\", "/")
     try:

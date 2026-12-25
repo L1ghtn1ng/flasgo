@@ -156,8 +156,8 @@ def test_async_templates_render_from_async_handlers(tmp_path: Path) -> None:
 
     client = app.test_client()
     assert client.get("/async").text == "Hello &lt;b&gt;"
-    # Inside the server's event loop the synchronous helper cannot drive an async template.
-    assert client.get("/sync").status_code == 500
+    # Sync handlers run in a worker thread, where no event loop is running, so the synchronous helper works.
+    assert client.get("/sync").text == "Hello x"
 
     async def render_inside_loop() -> None:
         with pytest.raises(RuntimeError, match="enable_async=True"):

@@ -32,7 +32,8 @@ def test_fast_header_check_only_accepts_valid_headers(template: str) -> None:
                 assert valid or not _all_headers_plain(ResponseHeaders(headers)), (name, value)
                 response = Response(b"")
                 response.headers.update(headers)
-                assert _accepts(response.prepare) is valid, (name, value)
+                # A space or tab at either end is removed before the check.
+                assert _accepts(response.prepare) is _accepts(_validate_header, name, value.strip(" \t")), (name, value)
 
 
 def test_empty_header_name_is_not_hidden_by_other_names() -> None:

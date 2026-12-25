@@ -62,7 +62,7 @@ class SecureTemplateLoader(BaseLoader):
             except OSError as exc:
                 raise TemplateNotFound(template) from exc
             if len(payload) > self.max_template_bytes:
-                raise TemplateNotFound(template)
+                raise TemplateNotFound(template, f"Template {template!r} is larger than max_template_bytes ({self.max_template_bytes}).")
 
             source = payload.decode(self.encoding)
             expected_mtime = resolved.stat().st_mtime

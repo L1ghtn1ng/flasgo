@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from flasgo import Depends, Flasgo, HTTPException
+from flasgo._threads import WorkerThreads
 from flasgo.app import _copy_session
 from flasgo.di import DependencyContext
 from flasgo.session import Session
@@ -14,7 +15,7 @@ from flasgo.session import Session
 
 def test_unused_dependency_scopes_close_without_hiding_the_exception() -> None:
     async def run() -> None:
-        context = DependencyContext()
+        context = DependencyContext(WorkerThreads().for_request())
         with pytest.raises(ValueError, match="handler failed"):
             async with context.function_stack:
                 raise ValueError("handler failed")
@@ -33,7 +34,7 @@ def test_cleanup_runs_once_even_when_the_scope_is_closed_repeatedly(scope: Any) 
         closed.append(scope)
 
     async def run() -> None:
-        context = DependencyContext()
+        context = DependencyContext(WorkerThreads().for_request())
         async with context.function_stack:
             assert await context.enter(resource(), Depends(resource, scope=scope)) == "resource"
             assert closed == []
@@ -52,7 +53,7 @@ def test_scope_can_be_used_again_after_it_was_closed_empty() -> None:
         closed.append("closed")
 
     async def run() -> None:
-        context = DependencyContext()
+        context = DependencyContext(WorkerThreads().for_request())
         await context.close_request()
         context.request_stack.open().push_async_callback(close)
         await context.close_request()
@@ -71,7 +72,7 @@ def test_provider_cannot_suppress_the_application_exception(scope: Any) -> None:
             return
 
     async def run() -> None:
-        context = DependencyContext()
+        context = DependencyContext(WorkerThreads().for_request())
         await context.enter(resource(), Depends(resource, scope=scope))
         error = ValueError("handler failed")
         stack = context.function_stack if scope == "function" else context.request_stack

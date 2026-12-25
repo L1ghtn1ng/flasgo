@@ -391,7 +391,7 @@ def _routes_command(args: argparse.Namespace) -> int:
             if args.output is None:
                 print(document, end="")
             else:
-                _atomic_write(Path(args.output), document)
+                _write_output(Path(args.output), document)
         else:
             print(snapshot["scope"])
             for route in snapshot["routes"]:
@@ -412,7 +412,7 @@ def _openapi_command(args: argparse.Namespace) -> int:
     if args.output is None:
         print(document, end="")
     else:
-        _atomic_write(Path(args.output), document)
+        _write_output(Path(args.output), document)
     return 0
 
 
@@ -443,7 +443,7 @@ def _check_command(args: argparse.Namespace) -> int:
     errors: list[str] = []
     seen_http: set[tuple[str, str]] = set()
     seen_ws: set[str] = set()
-    seen_names: set[str] = set()
+    seen_names: dict[str, str] = {}
 
     for route in app._routes:
         for method in route.methods:
@@ -451,27 +451,31 @@ def _check_command(args: argparse.Namespace) -> int:
             if key in seen_http:
                 errors.append(f"duplicate HTTP route: {method} {route.raw_path}")
             seen_http.add(key)
-        if route.name:
-            if route.name in seen_names:
-                errors.append(f"duplicate route name: {route.name}")
-            seen_names.add(route.name)
+        if route.name and seen_names.setdefault(route.name, route.raw_path) != route.raw_path:
+            errors.append(f"duplicate route name: {route.name}")
 
     for route in app._websocket_routes:
         if route.raw_path in seen_ws:
             errors.append(f"duplicate WebSocket route: {route.raw_path}")
         seen_ws.add(route.raw_path)
-        if route.name:
-            if route.name in seen_names:
-                errors.append(f"duplicate route name: {route.name}")
-            seen_names.add(route.name)
+        if route.name and seen_names.setdefault(route.name, route.raw_path) != route.raw_path:
+            errors.append(f"duplicate route name: {route.name}")
 
     errors.extend(
         f"missing authentication backend: {auth.backend}" for auth in app._route_auth.values() if auth.backend not in app._auth_backends
     )
 
+    errors.extend(app._misplaced_auth())
+
     internal_paths: set[str] = set()
     if app.settings.ENABLE_DOCS:
         internal_paths.update((app.settings.DOCS_PATH, app.settings.OPENAPI_PATH))
+        if app.settings.DOCS_AUTH_BACKEND and app.settings.DOCS_AUTH_BACKEND.strip() not in app._auth_backends:
+            errors.append(f"missing authentication backend: {app.settings.DOCS_AUTH_BACKEND} (DOCS_AUTH_BACKEND)")
+        try:
+            app.openapi_spec()
+        except Exception as exc:
+            errors.append(f"the API documentation cannot be created: {exc}")
     if app.settings.METRICS_ENABLED:
         internal_paths.add(app.settings.METRICS_PATH)
     errors.extend(
@@ -504,6 +508,13 @@ def _check_command(args: argparse.Namespace) -> int:
         if not failed:
             print("Flasgo check passed.")
     return int(failed)
+
+
+def _write_output(path: Path, value: str) -> None:
+    try:
+        _atomic_write(path, value)
+    except OSError as exc:
+        raise SystemExit(f"Cannot write {path}: {exc.strerror or exc}") from None
 
 
 def _atomic_write(path: Path, value: str) -> None:
@@ -567,9 +578,13 @@ def _db_command(args: argparse.Namespace) -> int:
         # A relative directory stays relative so Alembic records a portable "%(here)s/..." script_location.
         directory = Path(args.directory).expanduser()
         try:
+            for file in (files.ini, files.toml):
+                file.parent.mkdir(parents=True, exist_ok=True)
             command.init(config, str(directory), template=args.template, package=True)
         except _alembic_command_error() as exc:
             raise SystemExit(f"Alembic: {exc}") from None
+        except OSError as exc:
+            raise SystemExit(f"Cannot create the migration files: {exc}") from None
         print(_db_init_next_steps(files.ini, directory, args))
         return 0
     config_kwargs = _alembic_config_kwargs(files)
@@ -727,7 +742,12 @@ _DB_ACTIONS: dict[str, Callable[[Any, Any, argparse.Namespace], object]] = {
     "migrate": lambda command, config, args: command.revision(config, message=args.message, autogenerate=True),
     "revision": lambda command, config, args: command.revision(config, message=args.message),
     "upgrade": lambda command, config, args: command.upgrade(config, args.revision, sql=args.sql),
-    "downgrade": lambda command, config, args: command.downgrade(config, args.revision, sql=args.sql),
+    "downgrade": lambda command, config, args: command.downgrade(
+        # Without a database connection, Alembic has to be told where to start.
+        config,
+        "head:-1" if args.sql and args.revision == "-1" else args.revision,
+        sql=args.sql,
+    ),
     "current": lambda command, config, args: command.current(config, check_heads=args.check_heads, verbose=args.verbose),
     "history": lambda command, config, args: command.history(
         config, rev_range=args.rev_range, verbose=args.verbose, indicate_current=args.indicate_current

@@ -497,6 +497,26 @@ def test_check_fails_when_app_registration_rejects_duplicate_routes(
     assert "conflicts with an existing route pattern" in capsys.readouterr().err
 
 
+def test_check_reports_authorization_that_has_no_effect(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    app_file = tmp_path / "app.py"
+    app_file.write_text(
+        "from flasgo import Depends, Flasgo\n"
+        "app = Flasgo()\n"
+        "@app.authorize()\n"
+        "def guard(): ...\n"
+        "@app.before_request\n"
+        "@app.authorize()\n"
+        "def hook(request): ...\n"
+        "@app.get('/admin', dependencies=[Depends(guard)])\n"
+        "def admin(): return 'secret'\n",
+        encoding="utf-8",
+    )
+    assert cli_module.main(["check", str(app_file)]) == 1
+    errors = capsys.readouterr().err
+    assert "authorize() on the dependency 'guard' does not protect route '/admin'" in errors
+    assert "authorize() on the before_request hook 'hook' protects nothing" in errors
+
+
 @pytest.mark.parametrize("failure", [None, "import", "registration", "attribute"])
 def test_check_json_remains_parseable_during_application_loading(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], failure: str | None
@@ -1305,7 +1325,7 @@ def test_routes_output_failure_preserves_baseline_and_removes_temporary_file(tmp
         raise OSError("replacement failed")
 
     monkeypatch.setattr(cli_module.os, "replace", fail_replace)
-    with pytest.raises(OSError, match="replacement failed"):
+    with pytest.raises(SystemExit, match=r"Cannot write .*replacement failed"):
         cli_module.main(["routes", "unused", "--json", "--output", str(output)])
     assert output.read_text() == "existing"
     assert list(tmp_path.iterdir()) == [output]

@@ -264,13 +264,13 @@ def test_cleanup_queue_overflow_is_explicit_and_pending_work_drains(monkeypatch:
             with pytest.raises(RuntimeError, match="cleanup capacity exhausted"):
                 await overflow.aclose()
             assert not overflow._closed
-            assert streaming_module._active_cleanups == 1
+            assert len(streaming_module._active_cleanups) == 1
             assert len(streaming_module._pending_cleanups) == 1
             release.set()
             await _drain_stream_cleanups()
             assert entered == ["active", "pending", "underlying"]
             assert not streaming_module._pending_cleanups
-            assert streaming_module._active_cleanups == 0
+            assert len(streaming_module._active_cleanups) == 0
             await overflow.aclose()
             assert entered == ["active", "pending", "underlying", "overflow"]
             assert observed == []
@@ -352,7 +352,7 @@ def test_deferred_cleanup_preserves_owning_loop_and_context(monkeypatch: pytest.
             finally:
                 await _drain_stream_cleanups()
         assert not streaming_module._pending_cleanups
-        assert streaming_module._active_cleanups == 0
+        assert len(streaming_module._active_cleanups) == 0
 
     asyncio.run(run())
 
@@ -1115,7 +1115,7 @@ def test_cancellation_resistant_cleanup_has_a_hard_process_limit() -> None:
             for response in responses:
                 await response.aclose()
             assert ResistantCloser.entered == streaming_module._MAX_ACTIVE_CLEANUPS
-            assert streaming_module._active_cleanups == streaming_module._MAX_ACTIVE_CLEANUPS
+            assert len(streaming_module._active_cleanups) == streaming_module._MAX_ACTIVE_CLEANUPS
             assert len(streaming_module._pending_cleanups) == 2
             for response in responses[-2:]:
                 await response.aclose()
@@ -1123,7 +1123,7 @@ def test_cancellation_resistant_cleanup_has_a_hard_process_limit() -> None:
         finally:
             release.set()
             await _drain_stream_cleanups()
-        assert streaming_module._active_cleanups == 0
+        assert len(streaming_module._active_cleanups) == 0
         assert ResistantCloser.entered == streaming_module._MAX_ACTIVE_CLEANUPS + 2
         assert not streaming_module._pending_cleanups
         assert all(response._closed for response in responses)

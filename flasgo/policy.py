@@ -1,9 +1,11 @@
 import json
+import math
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .auth import AllowAny, HasScope, IsAuthenticated
-from .ratelimit import endpoint_rate_limits
+from .security import is_generated_secret_key
+from .settings import misspelled_settings
 from .validation import SchemaRegistry
 
 if TYPE_CHECKING:
@@ -111,13 +113,13 @@ def policy_snapshot(app: Flasgo) -> dict[str, Any]:
                             "scope": rule.scope,
                             "key": "application-owned" if rule.key_func else "client_ip",
                         }
-                        for rule in endpoint_rate_limits(route.endpoint)
+                        for rule in app._rate_limits_for(route.endpoint)
                     ],
                     "response_contract": _response_schema(getattr(route, "response_model", None)),
                 }
             )
     routes.sort(key=lambda route: (route["protocol"], route["path"], route["methods"], route["name"] or ""))
-    return {
+    snapshot = {
         "schema_version": 1,
         "scope": "Framework configuration only; custom authorization and middleware require application review.",
         "controls": {
@@ -167,6 +169,9 @@ def policy_snapshot(app: Flasgo) -> dict[str, Any]:
         },
         "routes": routes,
     }
+    controls = cast(dict[str, Any], snapshot["controls"])
+    controls.update({name: "unlimited" for name, value in controls.items() if value == math.inf})  # JSON has no infinity.
+    return snapshot
 
 
 def deployment_issues(app: Flasgo) -> list[PolicyIssue]:
@@ -215,8 +220,17 @@ def deployment_issues(app: Flasgo) -> list[PolicyIssue]:
             "WebSocket browser origin protections have been relaxed.",
         ),
         (not security.enforce_no_store_cache, "FG009", "Default sensitive-response cache protection is disabled."),
+        (
+            is_generated_secret_key(security.secret_key),
+            "FG012",
+            "SECRET_KEY is not set; every process creates its own, so sessions end at a restart and fail with several workers.",
+        ),
     )
     issues = [PolicyIssue(code, message) for condition, code, message in checks if condition]
+    for name, meant in misspelled_settings(app.settings.EXTRA).items():
+        issues.append(PolicyIssue("FG013", f"Setting {name} is unknown and has no effect; use {meant}."))
+    unused = "authorize() on {} protects no route. If a decorator between them replaces the function, it needs functools.wraps."
+    issues.extend(PolicyIssue("FG014", unused.format(name)) for name in app._unused_authorizations())
     for route in (*app._routes, *app._websocket_routes):
         auth = app._auth_for(route.endpoint, public=route.public)
         if route.public and auth is not None:

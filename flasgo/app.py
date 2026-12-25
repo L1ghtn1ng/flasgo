@@ -1,34 +1,56 @@
 import asyncio
 import copy
+import errno
+import functools
+import gc
 import inspect
 import logging
 import re
 import secrets
+import socket
 import sys
 import time
+import warnings
+import weakref
 from annotationlib import Format
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast, get_args, get_origin, get_type_hints, override
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, TypeIs, cast, get_args, get_origin, override
 from uuid import uuid4
 
-from ._request import Request, scope_header_values
+from ._callables import (
+    ServedCallables,
+    is_served,
+    keep_partial,
+    mark_policy_class,
+    method_function,
+    reject_unapplied_decorator,
+    table_key,
+    unapplied_decorator,
+    underlying_callables,
+    wrapped_functions,
+)
+from ._request import BodyReceive, Request, scope_header_values
 from ._session import Session, SessionSigner
+from ._threads import RequestThread, WorkerThreads, bind_request_thread, request_thread
 from .auth import (
+    AllowAny,
     AuthBackend,
     AuthIdentity,
     AuthResult,
+    HasScope,
     IsAuthenticated,
     Permission,
     PermissionLike,
     User,
     auth_backend_openapi_scheme,
     extract_bearer_token,
+    is_same_permission,
     validate_openapi_security_scheme,
 )
 from .contracts import contract_response, validate_response_model
@@ -43,21 +65,32 @@ from .debug import Debug
 from .di import DependencyContext, resolve_endpoint_arguments
 from .docs import swagger_ui_response
 from .exceptions import HTTPException, _RequestRejection
-from .logging import configure_logging, log_event
+from .logging import configure_logging, log_event, release_reused_traceback, release_traceback, was_answered
 from .metrics import Metrics, normalize_http_method
 from .openapi import build_openapi_spec
-from .params import Depends, Provider, compile_endpoint_plan
+from .params import (
+    Depends,
+    Provider,
+    compile_endpoint_plan,
+    reject_dependencies,
+    reject_model_dependencies,
+    walk_bindings,
+    websocket_parameter,
+)
 from .ratelimit import (
+    SHARED_SCOPES_KEY,
     RateLimitBackend,
     RateLimitDecision,
     RateLimiter,
+    RateLimitRule,
+    SharedScope,
     build_rate_limit_response,
     endpoint_rate_limits,
     rate_limit,
     rate_limit_success_headers,
 )
 from .registration import RouteDecorators, route_methods
-from .response import HTTP_TOKEN_RE, Response, ResponseValue, status_allows_body, to_response
+from .response import HTTP_TOKEN_RE, Response, ResponseValue, copy_response, returned_status, status_allows_body, to_response
 from .routing import (
     Endpoint,
     MatchResult,
@@ -72,15 +105,16 @@ from .security import (
     SecurityConfig,
     SecurityFailureThrottle,
     apply_security_headers,
-    csrf_is_valid,
+    csrf_failure,
     ensure_csrf_cookie,
     host_is_allowed,
+    is_generated_secret_key,
     websocket_origin_is_allowed,
 )
 from .server import run_dev_server
 from .server_sessions import ServerSideSessions
-from .settings import SettingsInput, load_settings, validate_app_config
-from .ssrf import SSRFConfig, SSRFGuard, SSRFResolvedURL
+from .settings import SettingsInput, load_settings, misspelled_settings, validate_app_config
+from .ssrf import SSRFConfig, SSRFGuard, SSRFResolvedURL, SSRFViolation
 from .staticfiles import StaticDirectory, build_static_response, resolve_static_directory
 from .stores import StoreUnavailable, _StoreCapacityExceeded
 from .streaming import StreamingResponse
@@ -99,8 +133,10 @@ if TYPE_CHECKING:
 type BeforeMiddleware = Callable[[Request], ResponseValue | Awaitable[ResponseValue] | None]
 type AfterMiddleware = Callable[[Request, Response], ResponseValue | Awaitable[ResponseValue]]
 type ErrorHandler = Callable[[Request, Exception], ResponseValue | Awaitable[ResponseValue]]
-type LifespanHandler = Callable[[Flasgo], AsyncGenerator[None]]
+type LifespanHandler = Callable[[Flasgo], AsyncIterator[None]]
 
+# The application that serves the current connection, or runs its lifespan handler.
+_app_ctx: ContextVar[Flasgo | None] = ContextVar("flasgo_app", default=None)
 _request_ctx: ContextVar[Request | None] = ContextVar("flasgo_request", default=None)
 _session_ctx: ContextVar[Session | None] = ContextVar("flasgo_session", default=None)
 _user_ctx: ContextVar[User | None] = ContextVar("flasgo_user", default=None)
@@ -108,6 +144,8 @@ _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 # Stable HTTP server span known methods (RFC 9110 + PATCH + QUERY).
 # Unknown methods use "HTTP" in the span name per OTel HTTP span naming rules.
 _OTEL_HTTP_METHODS = frozenset({"CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY", "TRACE"})
+# The request's BodyReceive, also if the application wraps ``receive``.
+_BODY = "flasgo.body"
 # Set by __call__ so the head size is measured once per connection.
 _OVERSIZED_HEAD = "flasgo.oversized_head"
 _REJECTION_EVENTS = {
@@ -131,9 +169,72 @@ _INTERNAL_ERROR_EVENTS = {
     "permission-check-error": ("authorization", "permission_error"),
 }
 
+_BUILTIN_PERMISSIONS = (AllowAny, IsAuthenticated, HasScope)
+
+
+def _is_outage(exc: BaseException | None) -> bool:
+    """Return whether an error shows that a service is unreachable, rather than that a credential is wrong.
+
+    Only connection failures and timeouts qualify, directly or as the cause a library names with ``raise ... from``. A refused
+    outbound URL does not, even if its host could not be resolved: the client may have supplied it, and owns its DNS then.
+    Everything else may be how a backend reacts to a wrong credential, such as ``USERS[token]`` or a token library's
+    exception. Not counting those as failed logins would allow unlimited guessing. An error merely raised while handling an
+    outage does not qualify: a backend may fall back from an unreachable cache to ``USERS[token]``.
+    """
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, BaseExceptionGroup):
+            return all(_is_outage(item) for item in exc.exceptions)
+        if isinstance(exc, SSRFViolation):
+            return False
+        if isinstance(exc, StoreUnavailable | ConnectionError | TimeoutError | socket.gaierror) or _is_network_error(exc):
+            return True
+        exc = exc.__cause__
+    return False
+
+
+_NETWORK_ERRNOS = frozenset({errno.ENETDOWN, errno.ENETUNREACH, errno.ENETRESET, errno.EHOSTDOWN, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL})
+
+
+def _is_network_error(exc: BaseException) -> bool:
+    """Return whether a plain ``OSError`` is about the network. One about a file can come from a credential used as its name."""
+    if type(exc) is not OSError:
+        return False
+    # Without a number, it is what asyncio raises when the addresses of a host fail in different ways.
+    return exc.errno in _NETWORK_ERRNOS or (exc.errno is None and str(exc).startswith("Multiple exceptions: "))
+
+
+def _combine_auth(found: list[RouteAuth]) -> RouteAuth | None:
+    """Require every permission of every entry. They must agree on how the client is authenticated."""
+    if not found:
+        return None
+    backends = {auth.backend for auth in found}
+    if len(backends) > 1:
+        raise ValueError(
+            f"An endpoint cannot combine the auth backends {', '.join(map(repr, sorted(backends)))}. "
+            "Pass the same backend to every authorize() call for it."
+        )
+    permissions: list[PermissionLike] = []
+    for auth in found:
+        permissions.extend(item for item in auth.permissions if not any(item is known for known in permissions))
+    return RouteAuth(backend=found[0].backend, permissions=tuple(permissions))
+
+
+def _requires_all_of(enforced: RouteAuth | None, declared: RouteAuth, *, any_backend: bool = False) -> bool:
+    """Return whether ``enforced`` contains every permission of ``declared``, checked with the same backend."""
+    required = [permission for permission in declared.permissions if type(permission) is not AllowAny]
+    if not required:
+        return True
+    return (
+        enforced is not None
+        and (any_backend or enforced.backend == declared.backend)
+        and all(any(is_same_permission(item, known) for known in enforced.permissions) for item in required)
+    )
+
 
 class _DefaultAuthBackend:
-    def __call__(self, req: Request) -> User | None:
+    async def __call__(self, req: Request) -> User | None:
         return None
 
 
@@ -245,8 +346,16 @@ def user() -> User:
     return current
 
 
+# The applications that authorized each function, and those that share each template environment.
+_authorizing_apps: weakref.WeakKeyDictionary[object, weakref.WeakSet[Flasgo]] = weakref.WeakKeyDictionary()
+_template_apps: weakref.WeakKeyDictionary[object, weakref.WeakSet[Flasgo]] = weakref.WeakKeyDictionary()
+
+
 class Flasgo(RouteDecorators):
     """Async-first web application with Flask-style routing and secure defaults."""
+
+    # How often any application's authorize() was used. A later use can concern functions that this application serves.
+    _authorizations: ClassVar[int] = 0
 
     def __init__(
         self,
@@ -293,18 +402,35 @@ class Flasgo(RouteDecorators):
         self._before: list[BeforeMiddleware] = []
         self._after: list[AfterMiddleware] = []
         self._error_handlers: dict[type[Exception], ErrorHandler] = {}
+        self._worker_threads = WorkerThreads(self.settings.SYNC_WORKER_THREADS)
         self._session_signer = SessionSigner(self.security.secret_key)
         self._auth_backends: dict[str, AuthBackend] = {"default": _default_auth_backend}
         self._auth_backend_schemes: dict[str, dict[str, Any]] = {}
         self._route_auth: dict[object, RouteAuth] = {}
-        # Blueprint endpoint copies: their authorization is fixed when the blueprint is registered.
-        self._auth_snapshots: set[object] = set()
+        # Blueprint endpoint copies, with the authorized wrappers around the original. Both are fixed when the blueprint
+        # is registered.
+        self._auth_snapshots: dict[object, list[tuple[object, RouteAuth]]] = {}
         self._authorized_wrappers: dict[object, list[object]] = {}
+        self._served = ServedCallables()
+        self._auth_placement_checked = -1
+        self._reported_unused: set[str] = set()
+        self._auth_problems: list[str] = []
+        self._rate_limit_scopes: dict[str, SharedScope] | None = None
         self._rate_limiter: RateLimitBackend = rate_limiter if rate_limiter is not None else RateLimiter()
         self._session_backend = session_backend
         self._openapi_cache: dict[str, Any] | None = None
         self._openapi_dirty = True
         self._security_throttle = SecurityFailureThrottle(self.security)
+        # Another site can make a visitor's browser send requests that fail authentication, so failures that the browser
+        # marks as coming from elsewhere are counted separately. A page can send those without a credential, unlike a visitor
+        # who follows a link, so they are kept apart as well. With the visitor's credential, a page can only cause a denial
+        # where the visitor lacks a permission, and that is counted by user and route.
+        # Every kind is limited, because a client can forge the marker. Each gets half the limit, so that being counted in
+        # several places does not allow many more guesses. It protects visitors as well: a page can fill any limit.
+        self._cross_site_throttle = SecurityFailureThrottle(self.security, share=2)
+        self._same_site_throttle = SecurityFailureThrottle(self.security, share=2)
+        self._anonymous_throttle = SecurityFailureThrottle(self.security, share=2)
+        self._denied_user_throttle = SecurityFailureThrottle(self.security, share=2)
         # Host and CSRF failures can be induced from another site through the victim's own browser, so they are
         # counted separately: they throttle further failing requests but never lock out a client's credentials.
         self._request_check_throttle = SecurityFailureThrottle(self.security)
@@ -336,6 +462,8 @@ class Flasgo(RouteDecorators):
             else None
         )
         self.templates = templates
+        if templates is not None:
+            self._add_url_for(templates)
         self.ssrf = SSRFGuard(
             SSRFConfig(
                 enabled=bool(self.settings.SSRF_ENABLED),
@@ -369,6 +497,7 @@ class Flasgo(RouteDecorators):
         self._track_response(req, response)
         await req.body()
         response.receive = req.receive
+        response._request = req
 
     def _host_header_allowed(self, scope: Scope) -> bool:
         """Return whether the scope carries exactly one allowed Host header (always true when enforcement is off)."""
@@ -403,15 +532,21 @@ class Flasgo(RouteDecorators):
 
     async def _dispatch_asgi(self, scope: Scope, receive: Receive, send: Send) -> None:
         scope_type = scope.get("type")
-        if scope_type == "http":
-            await self._handle_http(scope, receive, send)
-            return
-        if scope_type == "websocket":
-            await self._handle_websocket(scope, receive, send)
-            return
-        if scope_type == "lifespan":
-            await self._handle_lifespan(scope, receive, send)
-            return
+        if (self._auth_placement_checked != Flasgo._authorizations or self._auth_problems) and scope_type in {"http", "websocket"}:
+            self._check_auth_placement()  # Not every server and test runs the startup.
+        token = _app_ctx.set(self)
+        try:
+            if scope_type == "http":
+                await self._handle_http(scope, receive, send)
+                return
+            if scope_type == "websocket":
+                await self._handle_websocket(scope, receive, send)
+                return
+            if scope_type == "lifespan":
+                await self._handle_lifespan(scope, receive, send)
+                return
+        finally:
+            _app_ctx.reset(token)
         log_event(self._logger, logging.ERROR, "unsupported-asgi-scope", scope_type=scope_type)
         raise RuntimeError(f"Unsupported ASGI scope type: {scope_type!r}")
 
@@ -467,8 +602,12 @@ class Flasgo(RouteDecorators):
                 send (Send): Callable that sends ASGI events.
         """
         started = time.perf_counter()
-        req = Request(scope, receive)
+        body = BodyReceive(receive)
+        req = Request(scope, body)
         req.scope["flasgo.app"] = self
+        req.scope[_BODY] = body
+        thread = self._worker_threads.for_request()
+        bind_request_thread(req, thread)
         req.scope["max_request_body_bytes"] = self.security.max_request_body_bytes
         req.scope["request_read_timeout_seconds"] = self.security.request_read_timeout_seconds
         req.scope["max_multipart_parts"] = self.security.max_multipart_parts
@@ -488,7 +627,9 @@ class Flasgo(RouteDecorators):
         req.scope["user"] = User.anonymous()
         user_token = _user_ctx.set(req.scope["user"])
         contexts_reset = False
-        dependencies = DependencyContext(self._dependency_overrides.get())
+        answered: Exception | None = None
+        answered_before = False
+        dependencies = DependencyContext(thread, self._dependency_overrides.get())
         req.scope["flasgo.dependencies"] = dependencies
         try:
             persist_session = False
@@ -504,21 +645,31 @@ class Flasgo(RouteDecorators):
                         await self._bind_stream_receive(req, response)
                 persist_session = True
             except Exception as exc:
-                if session_before_dispatch is not None:
+                # A logout is kept: rolling it back would leave the visitor signed in after abort(401, "Signed out").
+                logged_out = isinstance(exc, HTTPException) and _was_emptied(loaded_session, session_before_dispatch)
+                if session_before_dispatch is not None and not logged_out:
                     loaded_session = session_before_dispatch
                     req.scope["session"] = loaded_session
                     _session_ctx.set(loaded_session)
+                self._move_rate_limit_headers(req, None)
                 await self._close_request_dependencies(req, dependencies, exc)
+                answered_before = was_answered(exc)
                 response = await self._handle_error(req, exc)
-                persist_session = req.scope.pop("flasgo.error_handler_succeeded", False) is True
+                if isinstance(exc, HTTPException) and self._find_error_handler(exc) is None:
+                    release_traceback(exc)
+                else:
+                    answered = exc
+                persist_session = req.scope.pop("flasgo.error_handler_succeeded", False) is True or logged_out
 
             try:
                 self._track_response(req, response)
-                await self._prepare_response(req, response, persist_session=persist_session)
+                prepared = copy_response(response)
+                self._move_rate_limit_headers(req, prepared)
+                await self._prepare_response(req, prepared, persist_session=persist_session)
             except Exception as exc:
                 self._observe_rejection_exception(req, exc)
                 await self._close_request_dependencies(req, dependencies, exc)
-                self._log_security_event(logging.ERROR, "response-prepare-failed", req=req)
+                self._log_security_event(logging.ERROR, "response-prepare-failed", req=req, exc=exc)
                 headers = {"x-request-id": req.request_id}
                 if isinstance(exc, StoreUnavailable):
                     status, detail = 503, "Service Unavailable"
@@ -528,6 +679,7 @@ class Flasgo(RouteDecorators):
                     headers = {**exc.headers, **headers}
                 else:
                     status, detail = 500, "Internal Server Error"
+                release_traceback(exc)
                 response = _http_exception_response(status, detail)
                 response.headers.update({key.lower(): value for key, value in headers.items()})
                 apply_security_headers(response, self.security)
@@ -535,6 +687,7 @@ class Flasgo(RouteDecorators):
                 if isinstance(cors, CORSConfig):
                     _apply_cors_response_headers(req, response, cors)
                 response.prepare()
+                prepared = response
 
             for background, observation in req.scope.get("flasgo.background_tasks", {}).items():
                 if background is not response.background:
@@ -553,9 +706,11 @@ class Flasgo(RouteDecorators):
             )
             if instrument and streaming:
                 self._metrics.streams_active.labels(route=route).inc()
+            # A long stream needs no thread unless a generator dependency stays open for it.
+            thread.release()
             try:
                 try:
-                    await response.send(observed_send, head_only=req.method == "HEAD")
+                    await prepared.send(observed_send, head_only=req.method == "HEAD")
                     sent = True
                 finally:
                     if instrument:
@@ -569,10 +724,12 @@ class Flasgo(RouteDecorators):
                 client_disconnected = isinstance(response, StreamingResponse) and response._metrics_outcome == "client_disconnect"
                 if not client_disconnected:
                     # A client closing a stream (routine for SSE) is not a server failure worth an ERROR.
-                    self._log_security_event(logging.ERROR, "response-send-failed", req=req)
+                    self._log_security_event(logging.ERROR, "response-send-failed", req=req, exc=exc)
+                release_traceback(exc)
             else:
                 await self._close_request_dependencies(req, dependencies)
 
+            thread.release()
             # Dependency teardown may attach a background container for the first time.
             self._track_response(req, response)
             duration = time.perf_counter() - started
@@ -611,6 +768,10 @@ class Flasgo(RouteDecorators):
             try:
                 await self._close_request_dependencies(req, dependencies, sys.exception())
             finally:
+                if answered is not None:  # Its handler and a background task may have reported it.
+                    release_reused_traceback(answered, reused=answered_before)
+                    answered = None  # Its traceback refers to this function, so it would stay until the next garbage collection.
+                thread.close()
                 for observation in req.scope.get("flasgo.background_tasks", {}).values():
                     observation.close()
                 if not contexts_reset:
@@ -631,13 +792,21 @@ class Flasgo(RouteDecorators):
         """Close request-scoped dependencies and record cleanup failures."""
         try:
             await dependencies.close_request(exc)
-        except Exception:
-            self._log_security_event(logging.ERROR, "dependency-cleanup-failed", req=req)
+        except Exception as cleanup_error:
+            self._log_security_event(logging.ERROR, "dependency-cleanup-failed", req=req, exc=cleanup_error)
+            if cleanup_error is not exc:  # That one has yet to be logged.
+                release_traceback(cleanup_error, chain=False)
 
     async def _handle_lifespan(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Keep sampler cleanup bound to the lifetime of this ASGI lifespan invocation."""
         with ExitStack() as cleanup:
             await self._run_lifespan(scope, receive, send, cleanup)
+
+    def _warn_about_settings(self) -> None:
+        if is_generated_secret_key(self.security.secret_key) and not self.settings.DEBUG:
+            log_event(self._lifespan_logger, logging.WARNING, "secret-key-not-configured")
+        for name in misspelled_settings(self.settings.EXTRA):
+            log_event(self._lifespan_logger, logging.WARNING, "unknown-setting", outcome=name)
 
     async def _run_lifespan(self, scope: Scope, receive: Receive, send: Send, cleanup: ExitStack) -> None:
         """Handle ASGI lifespan startup and shutdown events for the application.
@@ -662,8 +831,10 @@ class Flasgo(RouteDecorators):
                     return
                 try:
                     configure_logging(format=self.settings.LOG_FORMAT, level=self.settings.LOG_LEVEL)
+                    self._warn_about_settings()
+                    self._check_auth_placement()
                     if self._lifespan_handler is not None:
-                        iterator = self._lifespan_handler(self)
+                        iterator = cast(AsyncGenerator[None], self._lifespan_handler(self))
                         await anext(iterator)
                         self._lifespan_iterator = iterator
                     self._lifespan_active = True
@@ -674,13 +845,12 @@ class Flasgo(RouteDecorators):
                             cleanup.callback(self._metrics.stop_event_loop_sampler)
                         self._metrics.observe_lifespan("startup", "success")
                     await send({"type": "lifespan.startup.complete"})
-                except Exception:
+                except Exception as exc:
                     self._lifespan_active = False
                     if self._lifespan_iterator is not None:
                         await self._lifespan_iterator.aclose()
                         self._lifespan_iterator = None
-                    log_event(self._lifespan_logger, logging.ERROR, "lifespan-startup-failed")
-                    self._lifespan_logger.debug("lifespan startup exception", exc_info=True)
+                    log_event(self._lifespan_logger, logging.ERROR, "lifespan-startup-failed", exc_info=exc)
                     if self._metrics is not None:
                         self._metrics.observe_lifespan("startup", "failure")
                     await send(
@@ -703,18 +873,13 @@ class Flasgo(RouteDecorators):
                             raise RuntimeError("A Flasgo lifespan handler must yield exactly once.")
                     self._lifespan_iterator = None
                     self._lifespan_active = False
-                    if self._telemetry is not None:
-                        try:
-                            await asyncio.to_thread(self._telemetry.shutdown)
-                        except Exception:
-                            log_event(self._lifespan_logger, logging.WARNING, "otel-shutdown-failed")
-                            self._lifespan_logger.debug("OpenTelemetry shutdown exception", exc_info=True)
+                    await self._flush_telemetry()
                     if self._metrics is not None:
                         self._metrics.observe_lifespan("shutdown", "success")
                     await send({"type": "lifespan.shutdown.complete"})
-                except Exception:
-                    log_event(self._lifespan_logger, logging.ERROR, "lifespan-shutdown-failed")
-                    self._lifespan_logger.debug("lifespan shutdown exception", exc_info=True)
+                except Exception as exc:
+                    log_event(self._lifespan_logger, logging.ERROR, "lifespan-shutdown-failed", exc_info=exc)
+                    await self._flush_telemetry()
                     if self._metrics is not None:
                         self._metrics.observe_lifespan("shutdown", "failure")
                     await send(
@@ -730,6 +895,14 @@ class Flasgo(RouteDecorators):
             else:
                 raise RuntimeError(f"Unexpected lifespan event: {message_type!r}")
 
+    async def _flush_telemetry(self) -> None:
+        if self._telemetry is None:
+            return
+        try:
+            await asyncio.to_thread(self._telemetry.shutdown)
+        except Exception as exc:
+            log_event(self._lifespan_logger, logging.WARNING, "otel-shutdown-failed", exc_info=exc)
+
     async def _handle_websocket(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Handle a WebSocket connection from upgrade through completion, including routing, security checks, authorization, rate
         limiting, endpoint execution, and cleanup.
@@ -742,10 +915,12 @@ class Flasgo(RouteDecorators):
             send,
             max_message_bytes=self.settings.WEBSOCKET_MAX_MESSAGE_BYTES,
             max_messages_per_minute=self.settings.WEBSOCKET_MAX_MESSAGES_PER_MINUTE,
+            send_timeout=self.settings.WEBSOCKET_SEND_TIMEOUT_SECONDS,
         )
         route = "<unmatched>"
         outcome = "error"
         active = False
+        thread = self._worker_threads.for_request()
         try:
             await websocket.receive_connect()
             if scope.get(_OVERSIZED_HEAD):
@@ -760,6 +935,7 @@ class Flasgo(RouteDecorators):
             route = match.route_path
             websocket.path_params = dict(match.params)
             upgrade_req = self._request_from_websocket_scope(scope)
+            bind_request_thread(upgrade_req, thread)
             loaded_session = Session({})
             upgrade_req.scope["session"] = loaded_session
             upgrade_req.scope["user"] = User.anonymous()
@@ -777,6 +953,8 @@ class Flasgo(RouteDecorators):
                 outcome = "invalid_origin"
                 await websocket.deny(403, "Forbidden")
                 return
+            # A page of another site cannot get here, unless origins are not checked.
+            upgrade_req.scope["flasgo.trusted_origin"] = self.settings.WEBSOCKET_ENFORCE_ORIGIN and "origin" in upgrade_req.headers
 
             rate_limit_result = await self._check_rate_limits(upgrade_req, match.endpoint, phase="pre_auth")
             if isinstance(rate_limit_result, Response):
@@ -818,22 +996,28 @@ class Flasgo(RouteDecorators):
                 self._metrics.websocket_active.labels(route=route).inc()
                 active = True
             try:
-                await self._call_websocket_endpoint(websocket, match)
+                await self._call_websocket_endpoint(websocket, match, thread)
                 # A handler that returns without accepting is denied with 403 below, which is not a success.
                 outcome = "closed" if websocket.disconnected else "success" if websocket.accepted else "not_accepted"
             except WebSocketDisconnect:
                 outcome = "closed"
-            except Exception:
+            except Exception as exc:
+                if _denies_handshake(exc) and not websocket.accepted and not websocket.disconnected:
+                    outcome = f"denied_{exc.status_code}"
+                    release_traceback(exc)
+                    await websocket.deny(exc.status_code, exc.detail or _status_text(exc.status_code), headers=exc.headers)
+                    return
                 outcome = "handler_error"
                 log_event(
                     self._websocket_logger,
                     logging.ERROR,
                     "websocket-handler-error",
+                    exc_info=exc,
                     request_id=websocket.request_id,
                     route=route,
                     client=websocket.client_ip,
                 )
-                self._websocket_logger.debug("websocket handler exception", exc_info=True)
+                release_traceback(exc)
                 # The peer may already be gone; that must not relabel the handler failure as a clean close.
                 with suppress(WebSocketDisconnect):
                     if websocket.accepted:
@@ -847,22 +1031,25 @@ class Flasgo(RouteDecorators):
                     await websocket.deny(403, "WebSocket was not accepted")
         except WebSocketDisconnect:
             outcome = "closed"
-        except StoreUnavailable:
+        except StoreUnavailable as exc:
             outcome = "dispatch_error"
-            self._log_security_event(logging.ERROR, "shared-storage-unavailable", req=upgrade_req)
+            self._log_security_event(logging.ERROR, "shared-storage-unavailable", req=upgrade_req, exc=exc)
+            release_traceback(exc)
             if not websocket.accepted and not websocket.disconnected:
-                await websocket.deny(503, "Service Unavailable")
-        except Exception:
+                with suppress(WebSocketDisconnect):
+                    await websocket.deny(503, "Service Unavailable")
+        except Exception as exc:
             outcome = "dispatch_error"
             log_event(
                 self._websocket_logger,
                 logging.ERROR,
                 "websocket-dispatch-error",
+                exc_info=exc,
                 request_id=websocket.request_id,
                 route=route,
                 client=websocket.client_ip,
             )
-            self._websocket_logger.debug("websocket dispatch exception", exc_info=True)
+            release_traceback(exc)
             try:
                 if websocket.accepted:
                     await websocket.close(1011, "Internal Error")
@@ -871,6 +1058,7 @@ class Flasgo(RouteDecorators):
             except WebSocketDisconnect:
                 pass
         finally:
+            thread.close()
             duration = time.perf_counter() - started
             if self._metrics is not None:
                 if active:
@@ -946,12 +1134,16 @@ class Flasgo(RouteDecorators):
         self,
         websocket: WebSocket,
         match: WebSocketMatchResult,
+        thread: RequestThread,
     ) -> None:
+        arguments = dict(match.params)
         if match.websocket_parameter is not None:
-            value = match.endpoint(**{match.websocket_parameter: websocket}, **match.params)
-        else:
-            value = match.endpoint(**match.params)
-        await _maybe_await(value)
+            arguments[match.websocket_parameter] = websocket
+        result = await thread.invoke(match.endpoint, **arguments)
+        # Authentication may have used the thread; do not keep it for the life of the connection.
+        thread.release()
+        if inspect.isawaitable(result):
+            await result
 
     def _match_websocket_route(self, path: str) -> WebSocketMatchResult | None:
         for route in self._websocket_routes:
@@ -1023,6 +1215,9 @@ class Flasgo(RouteDecorators):
                 Callable[[WebSocketEndpoint], WebSocketEndpoint]: A decorator that registers and returns the WebSocket endpoint
         """
 
+        if not isinstance(path, str):
+            raise TypeError("A WebSocket route needs a path. Write @app.websocket('/path') with parentheses.")
+
         def decorator(func: WebSocketEndpoint) -> WebSocketEndpoint:
             self.add_websocket_route(path, func, name=name, public=public)
             return func
@@ -1051,15 +1246,20 @@ class Flasgo(RouteDecorators):
         """
         if not isinstance(public, bool):
             raise TypeError("public must be a bool.")
-        self._reject_duplicate_route_name(name)
-        route = WebSocketRoute(path, endpoint, name=name, public=public, websocket_parameter=_websocket_parameter(endpoint))
+        reject_unapplied_decorator(endpoint)
+        self._reject_duplicate_route_name(name, path)
+        route = WebSocketRoute(path, endpoint, name=name, public=public, websocket_parameter=websocket_parameter(endpoint, WebSocket))
         if any(
             existing.contract_shape == route.contract_shape
             or (existing.specificity == route.specificity and routes_overlap(existing.raw_path, route.raw_path))
             for existing in self._websocket_routes
         ):
             raise ValueError(f"WebSocket route {path!r} conflicts with an existing route pattern.")
+        self._auth_for(endpoint, public=public)  # Raises for conflicting backends before the route exists.
+        self._served.add(endpoint)
+        self._auth_placement_checked = -1
         self._websocket_routes.append(route)
+        self._rate_limit_scopes = None
         self._websocket_routes.sort(key=self._route_precedence, reverse=True)
 
     def lifespan(self, fn: LifespanHandler) -> LifespanHandler:
@@ -1084,7 +1284,9 @@ class Flasgo(RouteDecorators):
         return fn
 
     def before_request(self, fn: BeforeMiddleware) -> BeforeMiddleware:
+        reject_dependencies(fn, "before_request hook")
         self._before.append(fn)
+        self._auth_placement_checked = -1
         return fn
 
     def after_request(self, fn: AfterMiddleware) -> AfterMiddleware:
@@ -1094,12 +1296,22 @@ class Flasgo(RouteDecorators):
         responses, before-request short-circuits, 404/405 responses, authentication and authorization denials, and
         rate-limit rejections. Responses from error handlers, CSRF and host rejections do not pass through them.
         """
+        reject_dependencies(fn, "after_request hook")
         self._after.append(fn)
+        self._auth_placement_checked = -1
         return fn
 
-    def errorhandler(self, error_type: type[Exception]) -> Callable[[ErrorHandler], ErrorHandler]:
-        def decorator(fn: ErrorHandler) -> ErrorHandler:
-            self._error_handlers[error_type] = fn
+    def errorhandler[E: Exception, R](self, error_type: type[E]) -> Callable[[Callable[[Request, E], R]], Callable[[Request, E], R]]:
+        if not inspect.isclass(error_type) or not issubclass(error_type, BaseException):
+            raise TypeError(
+                f"errorhandler() needs an exception class, not {error_type!r}. For HTTP statuses such as 404, use "
+                "@app.errorhandler(HTTPException) and check error.status_code."
+            )
+
+        def decorator(fn: Callable[[Request, E], R]) -> Callable[[Request, E], R]:
+            reject_dependencies(fn, "error handler")
+            self._error_handlers[error_type] = cast(ErrorHandler, fn)
+            self._auth_placement_checked = -1
             return fn
 
         return decorator
@@ -1114,9 +1326,11 @@ class Flasgo(RouteDecorators):
         normalized = name.strip()
         if not normalized:
             raise ValueError("Auth backend name must not be empty. Pass a stable name such as 'default' or 'bearer'.")
+        reject_dependencies(backend, "auth backend")
         scheme = auth_backend_openapi_scheme(backend) if openapi_scheme is None else openapi_scheme
         validated_scheme = None if scheme is None else validate_openapi_security_scheme(normalized, scheme)
         self._auth_backends[normalized] = backend
+        self._auth_placement_checked = -1
         if validated_scheme is None:
             self._auth_backend_schemes.pop(normalized, None)
         else:
@@ -1128,48 +1342,220 @@ class Flasgo(RouteDecorators):
         return route.specificity, self._auth_for(route.endpoint, public=route.public) is not None
 
     def _auth_for(self, endpoint: object, *, public: bool) -> RouteAuth | None:
-        """Return the authorization a route endpoint carries, looking through ``functools.wraps`` wrappers.
+        """Return the combined authorization of a route endpoint, or ``None`` if it has none.
 
-        Authorization is recorded against the function ``authorize()`` decorated, so a wrapping decorator stacked
-        between the route decorator and ``authorize()`` would otherwise make the route silently public. Two shapes
-        are covered: the routed function wraps an authorized one (``route / wrapper / authorize``), and the routed
-        function is wrapped by an authorized one (``authorize / wrapper / route``). The second shape is inherited by
-        every route on the inner function except one declared ``public=True``, which is how a view is reused both
-        publicly and behind an authorized wrapper.
+        Authorization is recorded against the object ``authorize()`` decorated, which need not be the routed one. The
+        routed object may run or wrap authorized functions (``route / wrapper / authorize``, a method, a
+        ``functools.partial``, or an instance with ``__call__``); all of their requirements apply. It may also be wrapped
+        by authorized ones (``authorize / wrapper / route``). Unless the route is declared ``public=True``, an endpoint
+        without authorization inherits the first of these. The others apply too if this app serves them nowhere else: a
+        wrapper with a route of its own is a separate, possibly stricter, view of the same function.
         """
-        auth = self._route_auth.get(endpoint)
-        if auth is not None:
-            return auth
+        snapshot = self._auth_snapshot(endpoint)
+        if snapshot is not None:
+            own = self._route_auth.get(endpoint)
+            found, outer = [own] if own is not None else [], snapshot
+        else:
+            candidates = list(underlying_callables(endpoint))
+            found = [auth for candidate in candidates if (auth := self._recorded_auth(candidate)) is not None]
+            outer = self._outer_auth(endpoint, public=public, candidates=candidates)
+            if outer and not found:
+                found.append(outer[0][1])
+        # Checked on every call, because the wrapper may get its own route later.
+        found.extend(auth for wrapper, auth in outer if found and auth.backend == found[0].backend and wrapper not in self._served)
+        return _combine_auth(found)
+
+    def _outer_auth(self, endpoint: object, *, public: bool, candidates: list[object] | None = None) -> list[tuple[object, RouteAuth]]:
+        """Return the authorized wrappers around an endpoint with their authorization, first authorized first.
+
+        ``candidates`` are its underlying callables, if the caller has them already.
+        """
+        if public or not self._authorized_wrappers:
+            return []
+        wrappers = list(self._authorized_wrappers.get(table_key(endpoint), []))
+        # The object that a decorator returns for a method may be a new one each time the method is accessed.
+        for candidate in underlying_callables(endpoint) if candidates is None else candidates:
+            if (function := method_function(candidate)) is not None:
+                known = self._authorized_wrappers.get(table_key(function), [])
+                wrappers.extend(item for item in known if not any(item is wrapper for wrapper in wrappers))
+        return [(wrapper, self._route_auth[wrapper]) for wrapper in wrappers]
+
+    def _recorded_auth(self, endpoint: object) -> RouteAuth | None:
         try:
-            if endpoint in self._auth_snapshots:
-                return None
+            return self._route_auth.get(endpoint)
+        except TypeError:  # An unhashable object was never authorized itself, but what it runs may be.
+            return None
+
+    def _auth_snapshot(self, endpoint: object) -> list[tuple[object, RouteAuth]] | None:
+        try:
+            return self._auth_snapshots.get(endpoint)
         except TypeError:
-            pass
-        candidate = getattr(endpoint, "__wrapped__", None)
-        seen: set[int] = {id(endpoint)}
-        while candidate is not None and id(candidate) not in seen and len(seen) < 64:
-            try:
-                auth = self._route_auth.get(candidate)
-            except TypeError:  # unhashable objects in a ``__wrapped__`` chain were never authorized
-                break
-            if auth is not None:
-                return auth
-            seen.add(id(candidate))
-            candidate = getattr(candidate, "__wrapped__", None)
-        if not public:
-            try:
-                wrappers = self._authorized_wrappers.get(endpoint, ())
-            except TypeError:
-                wrappers = ()
-            for wrapper in wrappers:
-                auth = self._route_auth.get(wrapper)
-                if auth is not None:
-                    return auth
-        return None
+            return None
+
+    def _callbacks(self) -> Iterator[tuple[str, object]]:
+        """Yield the functions that Flasgo calls without checking authorization, each with its kind."""
+        yield from (("before_request hook", hook) for hook in self._before)
+        yield from (("after_request hook", hook) for hook in self._after)
+        yield from (("error handler", handler) for handler in self._error_handlers.values())
+        yield from (("auth backend", backend) for backend in self._auth_backends.values())
+        for permission in {id(item): item for auth in self._route_auth.values() for item in auth.permissions}.values():
+            yield "permission", permission
+            if (method := getattr(permission, "has_permission", None)) is not None:
+                yield "permission", method
+
+    def _misplaced_auth(self) -> list[str]:
+        """Describe each use of ``authorize()`` that checks nothing: on a callback, on a dependency, or with another application.
+
+        Callbacks and dependencies are called like any function. A dependency is fine if the route itself requires the same. If one
+        is a method, authorization of its class is for the endpoints in that class.
+        """
+
+        def declared_on(function: object) -> list[tuple[Flasgo, RouteAuth]]:
+            candidates = list(underlying_callables(function, owners=False))
+            apps = {self} | {app for item in candidates for app in _authorizing_apps.get(table_key(item), ())}
+            found = [(app, auth) for app in apps for item in candidates if (auth := app._recorded_auth(item)) is not None]
+            # Another application may protect the same function with other permissions, for example those of its own tenant.
+            return [item for item in found if item[0] is self] or found
+
+        problems: list[str] = []
+        for kind, callback in self._callbacks():
+            # A wrapper with a route of its own is an endpoint, and its authorization works there.
+            outer = [auth for wrapper, auth in self._outer_auth(callback, public=False) if wrapper not in self._served]
+            if any(not _requires_all_of(None, auth) for auth in (*(auth for _app, auth in declared_on(callback)), *outer)):
+                name = getattr(callback, "__qualname__", type(callback).__qualname__)
+                problems.append(
+                    f"authorize() on the {kind} {name!r} protects nothing, because Flasgo calls it without checking that. Authorize the "
+                    "endpoints, or register them on a Blueprint with permissions=[...]."
+                )
+        for route in self._routes:
+            providers = [binding.dependency.endpoint for binding in walk_bindings(route.endpoint_plan) if binding.dependency is not None]
+            declared = [(provider, *found) for provider in providers for found in declared_on(provider)]
+            if not declared:
+                continue
+            enforced = self._auth_for(route.endpoint, public=route.public)
+            for provider, app, auth in declared:
+                if route.public and app is not self:
+                    continue
+                if not _requires_all_of(enforced, auth, any_backend=app is not self):
+                    name = getattr(provider, "__qualname__", type(provider).__qualname__)
+                    problems.append(
+                        f"authorize() on the dependency {name!r} does not protect route {route.raw_path!r}, because Depends() only calls "
+                        "the function. Apply authorize() with the same permission objects and backend to the endpoint, or remove it "
+                        "from the dependency."
+                    )
+        for route in self._routes:
+            for binding in walk_bindings(route.endpoint_plan):
+                if binding.source in {"body", "form"}:  # Again, because a name may have been defined since the registration.
+                    reject_model_dependencies(binding.annotation, route.endpoint)
+        own_routes = {table_key(route.endpoint) for route in (*self._routes, *self._websocket_routes)}
+        for route in (*self._routes, *self._websocket_routes):
+            problems.extend(self._auth_left_out(route, own_routes))
+            elsewhere = self._auth_elsewhere(route)
+            enforced = self._auth_for(route.endpoint, public=route.public) if elsewhere else None
+            missing = [
+                getattr(item, "__qualname__", None) or (repr(item) if type(item) is HasScope else type(item).__name__)
+                for auth in elsewhere
+                for item in auth.permissions
+                if not _requires_all_of(enforced, RouteAuth(auth.backend, (item,)), any_backend=True)
+            ]
+            if missing:
+                problems.append(
+                    f"Route {route.raw_path!r} does not require {', '.join(dict.fromkeys(missing))}, which only authorize() of another "
+                    "application does. It has no effect outside the application it belongs to. Authorize the endpoint with this one "
+                    "too, or put the same permissions on a Blueprint. If everyone may call it here, register it with public=True or "
+                    "use authorize(AllowAny()) of this application."
+                )
+        return list(dict.fromkeys(problems))
+
+    def _auth_left_out(self, route: Route | WebSocketRoute, own_routes: set[object]) -> list[str]:
+        """Describe what ``authorize()`` of this application asks for an endpoint, but its route does not require."""
+        if route.public:
+            return []
+        enforced = self._auth_for(route.endpoint, public=False)
+        snapshot = self._auth_snapshot(route.endpoint)
+        problems: list[str] = []
+        if snapshot is not None:
+            # A blueprint serves a copy, which has the authorization of the moment when the blueprint was registered.
+            # Authorizing its function later is fine if that is for a route of its own.
+            originals = list(underlying_callables(route.endpoint))[1:]
+            later = [auth for item in originals if table_key(item) not in own_routes and (auth := self._recorded_auth(item)) is not None]
+            later += [auth for wrapper, auth in self._outer_auth(originals[0], public=False) if wrapper not in self._served]
+            if any(not _requires_all_of(enforced, auth) for auth in later):
+                problems.append(
+                    f"authorize() does not protect the blueprint route {route.raw_path!r}, because it was applied after the blueprint was "
+                    "registered. Call it before register_blueprint(), or pass permissions=[...] to the Blueprint. If everyone may call "
+                    "this route, register it with public=True."
+                )
+        outer = self._outer_auth(route.endpoint, public=False) if snapshot is None else snapshot
+        unserved = [auth for wrapper, auth in outer if wrapper not in self._served and not _requires_all_of(None, auth)]
+        others = {auth.backend for auth in unserved} - {enforced.backend if enforced else ""}
+        if enforced is not None and others:
+            problems.append(
+                f"Route {route.raw_path!r} uses the authentication backend {enforced.backend!r}, so authorize() with the backend "
+                f"{min(others)!r} on a wrapper of its endpoint has no effect. Use the same backend for both."
+            )
+        return problems
+
+    def _unused_authorizations(self) -> list[str]:
+        """Return the names of functions with ``authorize()`` that no route runs, so that it protects nothing.
+
+        A decorator without ``functools.wraps`` between ``authorize()`` and the route is the usual reason.
+        """
+        reached: set[object] = set()
+        for _kind, callback in self._callbacks():
+            reached.update(table_key(item) for item in underlying_callables(callback))
+        for route in (*self._routes, *self._websocket_routes):
+            endpoints = [route.endpoint]
+            if isinstance(route, Route):
+                bindings = walk_bindings(route.endpoint_plan)
+                endpoints += [binding.dependency.endpoint for binding in bindings if binding.dependency is not None]
+            for endpoint in endpoints:
+                snapshot = self._auth_snapshot(endpoint)
+                outer = self._outer_auth(endpoint, public=False) if snapshot is None else snapshot
+                reached.update(table_key(item) for item in (*underlying_callables(endpoint), *(wrapper for wrapper, _auth in outer)))
+        return sorted(getattr(item, "__qualname__", type(item).__qualname__) for item in self._route_auth if table_key(item) not in reached)
+
+    def _auth_elsewhere(self, route: Route | WebSocketRoute) -> list[RouteAuth]:
+        """Return what other applications require for an endpoint that this one was never told to authorize."""
+        if route.public:
+            return []
+        candidates = list(underlying_callables(route.endpoint))
+        if self._auth_snapshot(route.endpoint) is not None:
+            del candidates[0]  # A blueprint's copy, which has the permissions of the blueprint.
+
+        def required_by(app: Flasgo) -> list[RouteAuth]:
+            found = [auth for auth in map(app._recorded_auth, candidates) if auth is not None]
+            outer = [] if found else app._outer_auth(candidates[0], public=False)
+            return found or [auth for wrapper, auth in outer if wrapper not in app._served][:1]
+
+        others = {app for candidate in candidates for app in _authorizing_apps.get(table_key(candidate), ()) if app is not self}
+        if not others or required_by(self):
+            return []
+        return [auth for app in others for auth in required_by(app)]
+
+    def _check_auth_placement(self) -> None:
+        """Refuse to serve an application that relies on ``authorize()`` where it has no effect.
+
+        This cannot run when a route is registered: ``authorize()`` above the route decorator is applied after it.
+        """
+        if self._auth_placement_checked != Flasgo._authorizations:
+            self._auth_problems = self._misplaced_auth()
+            if self._auth_problems:
+                # An application that nothing uses any more, such as one from an earlier test, may only wait to be collected.
+                gc.collect()
+                self._auth_problems = self._misplaced_auth()
+            self._auth_placement_checked = Flasgo._authorizations
+        if self._auth_problems:
+            raise TypeError("\n".join(self._auth_problems))
+        for name in self._unused_authorizations():
+            if name not in self._reported_unused:
+                self._reported_unused.add(name)
+                log_event(self._logger, logging.WARNING, "authorize-without-route", endpoint=name)
 
     def _set_route_auth(self, endpoint: object, permissions: tuple[PermissionLike, ...], backend: str) -> None:
         """Record ``endpoint``'s authorization and refresh route precedence."""
         self._route_auth[endpoint] = RouteAuth(backend=backend, permissions=permissions or (IsAuthenticated(),))
+        self._auth_placement_checked = -1
         self._routes.sort(key=self._route_precedence, reverse=True)
         self._websocket_routes.sort(key=self._route_precedence, reverse=True)
         self._openapi_dirty = True
@@ -1179,27 +1565,46 @@ class Flasgo(RouteDecorators):
         *permissions: PermissionLike,
         backend: str = "default",
     ) -> Callable[[T], T]:
-        """Attach permission requirements to an endpoint using a registered authentication backend."""
+        """Attach permission requirements to an endpoint using a registered authentication backend.
+
+        Applying it again to the same endpoint, or to a wrapper of it, adds to the earlier requirements. Every call must
+        name the same backend.
+        """
         backend_name = backend.strip()
         if not backend_name:
             raise ValueError("Auth backend name must not be empty. Pass the name used in register_auth_backend(...).")
+        for permission in permissions:
+            _check_permission(permission)
 
+        @unapplied_decorator
         def decorator(endpoint: T) -> T:
             """Record endpoint authorization and refresh precedence for already registered routes."""
+            if isinstance(endpoint, classmethod | staticmethod):
+                # Routes get the function inside, or a method bound to it, never this object.
+                decorator(cast(T, endpoint.__func__))
+                return endpoint
+            if not callable(endpoint):
+                raise TypeError(
+                    f"authorize() needs a function, method, or class, not {type(endpoint).__name__!r}. Apply it below that decorator."
+                )
+            added = RouteAuth(backend=backend_name, permissions=permissions or (IsAuthenticated(),))
+            # Raises for a different backend anywhere below this endpoint, before anything is recorded.
+            _combine_auth([auth for auth in (self._auth_for(endpoint, public=True), added) if auth is not None])
+            combined = _combine_auth([auth for auth in (self._recorded_auth(endpoint), added) if auth is not None])
             # Remember which functions this one wraps, so a route registered on an inner function before an outer
             # wrapper was authorized (``authorize / wrapper / route``) still finds its authorization.
-            inner = getattr(endpoint, "__wrapped__", None)
-            seen: set[int] = {id(endpoint)}
-            while inner is not None and id(inner) not in seen and len(seen) < 64:
-                try:
-                    wrappers = self._authorized_wrappers.setdefault(inner, [])
-                except TypeError:  # an unhashable wrapped object cannot be a route endpoint
-                    break
+            for inner in wrapped_functions(endpoint):
+                wrappers = self._authorized_wrappers.setdefault(table_key(inner), [])
                 if not any(wrapper is endpoint for wrapper in wrappers):
                     wrappers.append(endpoint)
-                seen.add(id(inner))
-                inner = getattr(inner, "__wrapped__", None)
-            self._set_route_auth(endpoint, permissions, backend_name)
+            self._set_route_auth(endpoint, cast(RouteAuth, combined).permissions, backend_name)
+            for item in (endpoint, *wrapped_functions(endpoint)):
+                _authorizing_apps.setdefault(table_key(item), weakref.WeakSet()).add(self)
+            Flasgo._authorizations += 1
+            if inspect.isclass(endpoint):
+                mark_policy_class(endpoint)
+            elif isinstance(endpoint, functools.partial):
+                keep_partial(endpoint)
             return endpoint
 
         return decorator
@@ -1256,7 +1661,12 @@ class Flasgo(RouteDecorators):
             reserved_paths.update((self.settings.DOCS_PATH, self.settings.OPENAPI_PATH))
         if path in reserved_paths:
             raise ValueError(f"Route {path!r} conflicts with an enabled internal endpoint.")
-        self._reject_duplicate_route_name(name)
+        reject_unapplied_decorator(endpoint)
+        if _BRACE_PARAMETER_RE.search(path):
+            warnings.warn(
+                f"Route {path!r} matches the braces literally. Write parameters as <name> or <int:name>.", RuntimeWarning, stacklevel=2
+            )
+        self._reject_duplicate_route_name(name, path)
         normalized_methods: set[str] = set()
         for method in route_methods(methods):
             if not isinstance(method, str) or not HTTP_TOKEN_RE.fullmatch(method):
@@ -1285,23 +1695,32 @@ class Flasgo(RouteDecorators):
             public=public,
             response_model=response_model,
         )
-        if any(
+        conflicting = next(
             (
-                existing.contract_shape == route.contract_shape
-                and (existing.parameter_names != route.parameter_names or existing.methods & route.methods)
-            )
-            or (
-                existing.methods & route.methods
-                and existing.specificity == route.specificity
-                and routes_overlap(existing.raw_path, route.raw_path)
-            )
-            for existing in self._routes
-        ):
+                existing
+                for existing in self._routes
+                if (
+                    existing.contract_shape == route.contract_shape
+                    and (existing.parameter_names != route.parameter_names or existing.methods & route.methods)
+                )
+                or (
+                    existing.methods & route.methods
+                    and existing.specificity == route.specificity
+                    and routes_overlap(existing.raw_path, route.raw_path)
+                )
+            ),
+            None,
+        )
+        if conflicting is not None:
             raise ValueError(
-                f"HTTP route {path!r} duplicates or conflicts with an existing route pattern. "
-                "Reuse parameter names for disjoint methods and avoid overlapping methods."
+                f"HTTP route {path!r} duplicates or conflicts with an existing route pattern: {conflicting.raw_path!r}. Routes that differ "
+                "only in their parameters need the same parameter names and different methods."
             )
+        self._auth_for(endpoint, public=public)  # Raises for conflicting backends before the route exists.
+        self._served.add(endpoint, newest=self._auth_snapshot(endpoint) is None)
+        self._auth_placement_checked = -1
         self._routes.append(route)
+        self._rate_limit_scopes = None
         self._routes.sort(key=self._route_precedence, reverse=True)
         if resolved_cors is not None:
             self._has_cors_routes = True
@@ -1324,22 +1743,27 @@ class Flasgo(RouteDecorators):
             raise TypeError("Expected a Blueprint.")
         routes = list(self._routes)
         auth = dict(self._route_auth)
-        snapshots = set(self._auth_snapshots)
+        snapshots = dict(self._auth_snapshots)
+        served = self._served.snapshot()
         had_cors = self._has_cors_routes
         try:
             # add_route rejects duplicate names and conflicting routes, so a failure part-way through is rolled back.
+            for endpoint in blueprint._endpoints():
+                self._served.add(endpoint, newest=False)
             blueprint._register(self)
         except Exception:
             self._routes = routes
             self._route_auth = auth
             self._auth_snapshots = snapshots
+            self._served.restore(served)
+            self._rate_limit_scopes = None
             self._has_cors_routes = had_cors
             raise
 
-    def _reject_duplicate_route_name(self, name: str | None) -> None:
-        """Explicit route names identify one route for ``url_for``, so they must be unique across HTTP and WebSocket routes."""
-        if name is not None and any(route.name == name for route in (*self._routes, *self._websocket_routes)):
-            raise ValueError(f"Route name {name!r} is a duplicate; route names must be unique across HTTP and WebSocket routes.")
+    def _reject_duplicate_route_name(self, name: str | None, path: str) -> None:
+        """Explicit route names identify one URL for ``url_for``, so only routes for the same path can share one."""
+        if name is not None and any(route.name == name and route.raw_path != path for route in (*self._routes, *self._websocket_routes)):
+            raise ValueError(f"Route name {name!r} is a duplicate; HTTP and WebSocket routes for different paths need different names.")
 
     def url_for(self, endpoint: str, **values: Any) -> str:
         """
@@ -1353,16 +1777,18 @@ class Flasgo(RouteDecorators):
                 str: The generated URL, including the active application's root path when applicable.
 
         Raises:
-                ValueError: If the endpoint does not identify exactly one route.
+                ValueError: If the endpoint does not identify exactly one path.
         """
-        routes = [
-            route
+        paths = {
+            route.raw_path
             for route in (*self._routes, *self._websocket_routes)
             if (route.name or getattr(route.endpoint, "__name__", None)) == endpoint
-        ]
-        if len(routes) != 1:
-            raise ValueError("URL generation requires exactly one route with the requested name.")
-        result = build_url(routes[0].raw_path, values)
+        }
+        if not paths:
+            raise ValueError(f"No route is named {endpoint!r}. Use its function name, its name=..., or 'blueprint.name'.")
+        if len(paths) > 1:
+            raise ValueError(f"URL generation requires exactly one path, but {endpoint!r} names {sorted(paths)}. Set name=... on them.")
+        result = build_url(paths.pop(), values)
         active = _request_ctx.get()
         if active is not None and active.scope.get("flasgo.app") is self:
             result = _mount_prefix(active.scope) + result
@@ -1417,18 +1843,20 @@ class Flasgo(RouteDecorators):
                 reload_dirs (Sequence[str | Path] | None): Directories to monitor for reload-triggering changes.
         """
         configure_logging(format=self.settings.LOG_FORMAT, level=self.settings.LOG_LEVEL)
-        asyncio.run(
-            run_dev_server(
-                self,
-                host,
-                port,
-                reload=bool(self.settings.DEBUG) if reload is None else reload,
-                reload_dirs=reload_dirs,
-                websocket_max_message_bytes=self.settings.WEBSOCKET_MAX_MESSAGE_BYTES,
-                limit_concurrency=self.settings.SERVER_LIMIT_CONCURRENCY,
-                max_request_head_bytes=self.security.max_request_head_bytes,
+        # Uvicorn has already shut down cleanly when it passes Ctrl+C on, and the reloader when SIGTERM cancels it.
+        with suppress(KeyboardInterrupt, asyncio.CancelledError):
+            asyncio.run(
+                run_dev_server(
+                    self,
+                    host,
+                    port,
+                    reload=bool(self.settings.DEBUG) if reload is None else reload,
+                    reload_dirs=reload_dirs,
+                    websocket_max_message_bytes=self.settings.WEBSOCKET_MAX_MESSAGE_BYTES,
+                    limit_concurrency=self.settings.SERVER_LIMIT_CONCURRENCY,
+                    max_request_head_bytes=self.security.max_request_head_bytes,
+                )
             )
-        )
 
     def configure_templates(
         self,
@@ -1454,22 +1882,46 @@ class Flasgo(RouteDecorators):
         Returns:
             The configured Jinja template environment.
         """
-        self.templates = JinjaTemplates(
+        configured = JinjaTemplates(
             template_dirs,
-            globals={"url_for": self.url_for, **(globals or {})},
+            globals=globals,
             filters=filters,
             tests=tests,
             enable_async=enable_async,
             max_template_bytes=max_template_bytes,
         )
-        return self.templates
+        self._add_url_for(configured)
+        configured.environment.auto_reload = self.settings.DEBUG
+        self.templates = configured
+        return configured
+
+    def _add_url_for(self, templates: JinjaTemplates) -> None:
+        """Give templates a ``url_for`` of the application that renders them, which may share them with others."""
+        apps = _template_apps.setdefault(table_key(templates.environment), weakref.WeakSet())
+        apps.add(self)
+
+        # A function, because a template could read the attributes of an object, and with them the application's settings.
+        def url_for(endpoint: str, **values: Any) -> str:
+            current = _app_ctx.get()
+            app = current if current is not None and current in apps else self
+            return app.url_for(endpoint, **values)
+
+        cast(dict[str, Any], templates.environment.globals).setdefault("url_for", url_for)
 
     def render_template(self, template_name: str, context: Mapping[str, Any] | None = None) -> str:
-        return self._configured_templates().render(template_name, context)
+        token = _app_ctx.set(self)
+        try:
+            return self._configured_templates().render(template_name, context)
+        finally:
+            _app_ctx.reset(token)
 
     async def render_template_async(self, template_name: str, context: Mapping[str, Any] | None = None) -> str:
         """Render with templates configured via ``configure_templates(..., enable_async=True)``."""
-        return await self._configured_templates().render_async(template_name, context)
+        token = _app_ctx.set(self)
+        try:
+            return await self._configured_templates().render_async(template_name, context)
+        finally:
+            _app_ctx.reset(token)
 
     def _configured_templates(self) -> JinjaTemplates:
         if self.templates is None:
@@ -1557,6 +2009,17 @@ class Flasgo(RouteDecorators):
                 break
         return uuid4().hex
 
+    def _move_rate_limit_headers(self, req: Request, sent: Response | None) -> None:
+        """Keep one client's rate limit off the object that the application returned, which it may return again."""
+        returned, headers = req.scope.pop(_RATE_LIMIT_HEADERS, (sent, {}))
+        if not self._after:
+            if sent is not None:
+                sent.headers.update(headers)
+        elif returned is not sent:
+            for name, value in headers.items():
+                if returned.headers.get(name) == value:
+                    del returned.headers[name]
+
     def _track_response(self, req: Request, response: Response) -> None:
         """Track response streams for cleanup and attached background work for metrics.
 
@@ -1574,12 +2037,14 @@ class Flasgo(RouteDecorators):
         if id(response) not in tracked:
             tracked.add(id(response))
             dependencies = req.scope["flasgo.dependencies"]
-            dependencies.request_stack.open().push_async_callback(response.aclose)
+            dependencies.request_stack.open().push_async_callback(response._aclose_after_response)
 
     async def _prepare_response(self, req: Request, response: Response, *, persist_session: bool = True) -> None:
         """Prepare an HTTP response with request, security, CORS, session, CSRF, and finalization metadata."""
         if isinstance(response, StreamingResponse) and response.receive is None:
             await self._bind_stream_receive(req, response)
+        if persist_session and response.allow_public_cache:
+            self._check_public_response(req, response)
         response.headers.setdefault("x-request-id", req.request_id)
         apply_security_headers(response, self.security)
         is_cors_preflight = req.scope.get("flasgo.cors_preflight") is True
@@ -1602,6 +2067,20 @@ class Flasgo(RouteDecorators):
             if self.security.csrf_enabled:
                 ensure_csrf_cookie(req, response, self.security, session_token=session_token)
         response.prepare()
+
+    def _check_public_response(self, req: Request, response: Response) -> None:
+        """Handle a session change that a publicly cacheable response would drop, because it must not set cookies."""
+        if any(req.scope.get(key) for key in ("flasgo.static_file", "flasgo.cors_preflight", "flasgo.storage_failed")):
+            return  # Hooks often touch the session on every request, including those for static files.
+        current = req.scope.get("session")
+        if not isinstance(current, Session) or not current.modified:
+            return
+        if not current.data and req.cookie_values(self.security.session_cookie_name):
+            # A logout must take effect, so this response is not public after all.
+            response.allow_public_cache = False
+            response.headers["cache-control"] = "no-store"
+            return
+        self._log_security_event(logging.WARNING, "session-change-dropped", req=req)
 
     async def _handle_metrics_request(self, req: Request) -> Response | None:
         """Authenticate a metrics scrape before collecting and encoding it in a worker thread."""
@@ -1683,6 +2162,7 @@ class Flasgo(RouteDecorators):
         spec = build_openapi_spec(
             routes=self._routes,
             route_auth=lambda route: self._auth_for(route.endpoint, public=route.public),
+            rate_limited=lambda route: bool(self._rate_limits_for(route.endpoint)),
             auth_schemes=self._auth_backend_schemes,
             title=self.settings.API_TITLE,
             version=self.settings.API_VERSION,
@@ -1760,8 +2240,8 @@ class Flasgo(RouteDecorators):
                 req.scope["route_template"] = cors_match.route_path
                 req.scope["flasgo.cors"] = cors_match.cors
 
-        if self.security.csrf_enabled and not csrf_is_valid(req, self.security):
-            self._log_security_event(logging.WARNING, "csrf-check-failed", req=req)
+        if self.security.csrf_enabled and (failed_check := csrf_failure(req, self.security)) is not None:
+            self._log_security_event(logging.WARNING, "csrf-check-failed", req=req, outcome=failed_check)
             if self._register_request_check_failure(req):
                 return _security_rate_limit_response()
             return Response.text(
@@ -1770,7 +2250,7 @@ class Flasgo(RouteDecorators):
             )
 
         for fn in self._before:
-            value = await _maybe_await(fn(req))
+            value = await request_thread(req).call(fn, req)
             if value is not None:
                 response = to_response(value)
                 return await self._run_after_middleware(req, response)
@@ -1826,8 +2306,25 @@ class Flasgo(RouteDecorators):
             contract_response(raw_response, match.response_model, req) if match.response_model is not None else to_response(raw_response)
         )
         if rate_limit_result is not None:
-            response.headers.update(rate_limit_success_headers(rate_limit_result))
+            headers = rate_limit_success_headers(rate_limit_result)
+            req.scope[_RATE_LIMIT_HEADERS] = response, headers
+            if self._after:  # Hooks may read and change them.
+                response.headers.update(headers)
         return await self._run_after_middleware(req, response)
+
+    def _rate_limits_for(self, endpoint: Endpoint | WebSocketEndpoint) -> tuple[RateLimitRule, ...]:
+        return endpoint_rate_limits(endpoint, self._served.outer_rules(endpoint))
+
+    def _shared_scopes(self) -> dict[str, SharedScope]:
+        """Return what each shared rate-limit scope must remember, over all routes."""
+        if self._rate_limit_scopes is None:
+            scopes: dict[str, SharedScope] = {}
+            for route in (*self._routes, *self._websocket_routes):
+                for rule in self._rate_limits_for(route.endpoint):
+                    if rule.scope is not None:
+                        scopes[rule.scope] = SharedScope.of(rule).merge(scopes.get(rule.scope))
+            self._rate_limit_scopes = scopes
+        return self._rate_limit_scopes
 
     async def _check_rate_limits(
         self,
@@ -1849,7 +2346,7 @@ class Flasgo(RouteDecorators):
         """
         indexed_rules = [
             (index, rule)
-            for index, rule in enumerate(endpoint_rate_limits(endpoint))
+            for index, rule in enumerate(self._rate_limits_for(endpoint))
             if phase == "all" or (phase == "pre_auth" and rule.key_func is None) or (phase == "post_auth" and rule.key_func is not None)
         ]
         if not indexed_rules:
@@ -1865,6 +2362,7 @@ class Flasgo(RouteDecorators):
             )
             for index, rule in indexed_rules
         ]
+        req.scope[SHARED_SCOPES_KEY] = self._shared_scopes()
         with self._backend_operation(req, "rate_limit", "check_batch"):
             decisions = await self._rate_limiter.check_batch(rules_with_ids, req)
 
@@ -1892,7 +2390,9 @@ class Flasgo(RouteDecorators):
         current = response
         self._track_response(req, current)
         for fn in self._after:
-            current = to_response(await _maybe_await(fn(req, current)))
+            result = await request_thread(req).call(fn, req, current)
+            if result is not None:  # A hook that returns nothing keeps the response, including any changes it made.
+                current = to_response(result)
             self._track_response(req, current)
         return current
 
@@ -1908,11 +2408,11 @@ class Flasgo(RouteDecorators):
                 ResponseValue: The endpoint's response value.
         """
         arguments = await resolve_endpoint_arguments(match.endpoint_plan, req, match.params)
-        value = match.endpoint(**arguments)
-        return await _maybe_await(value)
+        return await request_thread(req).call(match.endpoint, **arguments)
 
     def _build_static_endpoint(self, directory: StaticDirectory) -> Endpoint:
         async def endpoint(*, request: Request, filename: str) -> Response:
+            request.scope["flasgo.static_file"] = True
             return await build_static_response(directory, filename, request=request)
 
         return endpoint
@@ -1968,18 +2468,22 @@ class Flasgo(RouteDecorators):
         self._observe_rejection_exception(req, exc)
         if isinstance(exc, StoreUnavailable):
             req.scope["flasgo.storage_failed"] = True
-            self._log_security_event(logging.ERROR, "shared-storage-unavailable", req=req)
+            self._log_security_event(logging.ERROR, "shared-storage-unavailable", req=req, exc=exc)
+            release_traceback(exc)
             return Response.text("Service Unavailable", status_code=503)
         handler = self._find_error_handler(exc)
         if handler is not None:
             try:
-                response = to_response(await _maybe_await(handler(req, exc)))
+                answer = await request_thread(req).call_error_handler(handler, req, exc)
+                response = self._http_exception_response(req, answer) if isinstance(answer, HTTPException) else to_response(answer)
                 req.scope["flasgo.error_handler_succeeded"] = True
                 return response
-            except Exception:
+            except Exception as handler_error:
                 # A failing error handler must never escape the app: fall back to the
                 # built-in responses so security headers and safe bodies still apply.
-                self._log_security_event(logging.ERROR, "error-handler-failed", req=req)
+                self._log_security_event(logging.ERROR, "error-handler-failed", req=req, exc=handler_error)
+                if handler_error is not exc:  # That one may be logged again below.
+                    release_traceback(handler_error, chain=False)
 
         if isinstance(exc, RequestValidationError):
             return Response.json(
@@ -1991,22 +2495,26 @@ class Flasgo(RouteDecorators):
                 status_code=422,
             )
         if isinstance(exc, HTTPException):
-            if not _is_final_status(exc.status_code):
-                self._log_security_event(logging.ERROR, "invalid-http-exception-status", req=req)
-                return Response.text("Internal Server Error. Check the application logs for the original failure.", status_code=500)
-            response = _http_exception_response(exc.status_code, exc.detail)
-            response.headers.update({key.lower(): value for key, value in exc.headers.items()})
-            return response
+            return self._http_exception_response(req, exc)
 
+        self._log_security_event(logging.ERROR, "unhandled-exception", req=req, exc=exc)
         debug_response = Debug.render_template_debug_error(req, exc, self.settings.DEBUG)
+        release_traceback(exc)
         if debug_response is not None:
             return debug_response
 
-        self._log_security_event(logging.ERROR, "unhandled-exception", req=req)
         return Response.text(
             "Internal Server Error. Check the application logs for the original failure.",
             status_code=500,
         )
+
+    def _http_exception_response(self, req: Request, exc: HTTPException) -> Response:
+        if not _is_final_status(exc.status_code):
+            self._log_security_event(logging.ERROR, "invalid-http-exception-status", req=req)
+            return Response.text("Internal Server Error. Check the application logs for the original failure.", status_code=500)
+        response = _http_exception_response(exc.status_code, exc.detail)
+        response.headers.update({key.lower(): value for key, value in exc.headers.items()})
+        return response
 
     def _find_error_handler(self, exc: Exception) -> ErrorHandler | None:
         """Find the registered error handler for an exception.
@@ -2065,6 +2573,8 @@ class Flasgo(RouteDecorators):
                 token = await self._session_backend.save(current, max_age=self.security.session_cookie_max_age) or ""
         else:
             token = self._session_signer.dumps(current.data) if current.data else ""
+        if len(self.security.session_cookie_name) + len(token) > _MAX_BROWSER_COOKIE_BYTES:
+            self._log_security_event(logging.WARNING, "session-cookie-too-large", req=req)
         # An empty token clears the cookie (Max-Age=0).
         response.set_cookie(
             self.security.session_cookie_name,
@@ -2105,16 +2615,32 @@ class Flasgo(RouteDecorators):
         if backend is None:
             self._log_security_event(logging.ERROR, events.backend_missing, req=req)
             return _AuthDenial("backend-missing", anonymous, backend_name=auth.backend)
-        if self._security_failure_is_limited(req):
-            self._log_security_event(logging.WARNING, "security-failure-rate-limit-exceeded", req=req)
-            return _AuthDenial("rate-limited", anonymous)
+        async with self._credential_throttle(req).attempt(req.client_ip):
+            if self._security_failure_is_limited(req):
+                self._log_security_event(logging.WARNING, "security-failure-rate-limit-exceeded", req=req)
+                return _AuthDenial("rate-limited", anonymous)
+            return await self._authenticate(req, auth, backend, set_user_ctx=set_user_ctx, events=events)
 
+    async def _authenticate(
+        self,
+        req: Request,
+        auth: RouteAuth,
+        backend: AuthBackend,
+        *,
+        set_user_ctx: bool,
+        events: _AuthEvents,
+    ) -> _AuthDenial | None:
+        """Run the backend and permission checks, recording a denial as a security failure."""
+        anonymous = User.anonymous()
         try:
             with self._backend_operation(req, "authentication", "authenticate"):
-                authenticated: AuthIdentity = await _maybe_await(backend(req))
-        except Exception:
-            self._log_security_event(logging.ERROR, events.backend_error, req=req)
-            if self._register_security_failure(req):
+                authenticated: AuthIdentity = await request_thread(req).call(backend, req)
+        except Exception as exc:
+            self._log_security_event(logging.ERROR, events.backend_error, req=req, exc=exc)
+            # An outage says nothing about the credentials, and counting it would lock out valid clients afterwards.
+            limited = not self._is_outage_for(req, exc) and self._register_security_failure(req)
+            release_traceback(exc)
+            if limited:
                 return _AuthDenial("rate-limited", anonymous)
             return _AuthDenial("backend-error", anonymous)
 
@@ -2124,11 +2650,35 @@ class Flasgo(RouteDecorators):
         if set_user_ctx:
             _user_ctx.set(resolved_user)
 
+        if not resolved_user.is_authenticated or not self._is_from_elsewhere(req):
+            return await self._check_permissions(req, auth, auth_result, events)
+        scope = f" {resolved_user.id!r} {req.scope.get('route_template', req.path)}"
+        async with self._denied_user_throttle.attempt(req.client_ip, scope):
+            if self._denied_user_throttle.is_limited(req.client_ip, scope):
+                self._observe_rejection(req, "security_rate_limit")
+                self._log_security_event(logging.WARNING, "security-failure-rate-limit-exceeded", req=req)
+                return _AuthDenial("rate-limited", resolved_user)
+            return await self._check_permissions(req, auth, auth_result, events, denied_scope=scope)
+
+    async def _check_permissions(
+        self,
+        req: Request,
+        auth: RouteAuth,
+        auth_result: AuthResult,
+        events: _AuthEvents,
+        *,
+        denied_scope: str | None = None,
+    ) -> _AuthDenial | None:
+        """Check the permissions of ``auth``. ``denied_scope`` counts a denial against this user and route only."""
+        resolved_user = req.scope["user"]
         for permission in auth.permissions:
             allowed = await self._evaluate_permission(permission, req, resolved_user)
             if not allowed:
                 self._log_security_event(logging.WARNING, events.denied, req=req)
-                if self._register_security_failure(req):
+                # An outage must not lock out users that the backend has authenticated. A client without a valid
+                # credential is counted anyway: it can cause a timeout itself, for example by withholding its request body.
+                excused = allowed is None and resolved_user.is_authenticated
+                if not excused and self._register_security_failure(req, denied_scope=denied_scope):
                     return _AuthDenial("rate-limited", resolved_user)
                 return _AuthDenial("permission-denied", resolved_user, challenge=auth_result.challenge)
         return None
@@ -2137,9 +2687,55 @@ class Flasgo(RouteDecorators):
         denial = await self._authorize(req, endpoint, set_user_ctx=True, public=public)
         return None if denial is None else _auth_denial_response(denial)
 
-    def _register_security_failure(self, req: Request) -> bool:
+    @staticmethod
+    def _is_outage_for(req: Request, exc: BaseException) -> bool:
+        """Return whether an error is an outage that the client cannot have caused, by withholding its body."""
+        body = req.scope.get(_BODY)
+        return _is_outage(exc) and not (isinstance(body, BodyReceive) and body.unfinished)
+
+    def _credential_throttle(self, req: Request) -> SecurityFailureThrottle:
+        """Return the throttle that both counts and limits this request's authentication failures."""
+        if not self._is_from_elsewhere(req):
+            return self._security_throttle
+        if not self._may_carry_credential(req):
+            return self._anonymous_throttle
+        return self._same_site_throttle if req.headers.get("sec-fetch-site") == "same-site" else self._cross_site_throttle
+
+    @staticmethod
+    def _is_from_elsewhere(req: Request) -> bool:
+        """Return whether the browser says that a page of another origin caused this request, and the app does not trust it.
+
+        No browser lets a page choose its ``Origin``, so the front ends that the application lists count like its own pages.
+        """
+        if req.headers.get("sec-fetch-site") not in {"cross-site", "same-site"} or req.scope.get("flasgo.trusted_origin"):
+            return False
+        cors = req.scope.get("flasgo.cors")
+        return not isinstance(cors, CORSConfig) or req.headers.get("origin") not in cors.allow_origins
+
+    def _may_carry_credential(self, req: Request) -> bool:
+        """Return whether a request from elsewhere has something that could identify a user.
+
+        Browsers leave ``SameSite`` cookies out of requests that another site's page makes, but not when the visitor
+        follows a link, or if the page is on another subdomain. A backend may use a cookie of its own, so any cookie counts
+        then, except the CSRF cookie, which every visitor gets. Metrics accept no cookie at all.
+        """
+        if "authorization" in req.headers:
+            return True
+        if "cookie" not in req.headers or req.path == self.settings.METRICS_PATH:
+            return False
+        if req.cookie_values(self.security.session_cookie_name):
+            return True
+        if req.headers.get("sec-fetch-site") == "cross-site" and req.headers.get("sec-fetch-dest") != "document":
+            return False
+        return any(name != self.security.csrf_cookie_name for name in req.cookies)
+
+    def _register_security_failure(self, req: Request, *, denied_scope: str | None = None) -> bool:
         """Register a security failure and observe any resulting throttle decision."""
-        if self._security_throttle.register(req.client_ip):
+        if denied_scope is not None:
+            limited = self._denied_user_throttle.register(req.client_ip, denied_scope)
+        else:
+            limited = self._credential_throttle(req).register(req.client_ip)
+        if limited:
             self._observe_rejection(req, "security_rate_limit")
             return True
         return False
@@ -2153,12 +2749,20 @@ class Flasgo(RouteDecorators):
 
     def _security_failure_is_limited(self, req: Request) -> bool:
         """Check existing failure state and observe a throttle decision without incrementing failures."""
-        if self._security_throttle.is_limited(req.client_ip):
+        if self._credential_throttle(req).is_limited(req.client_ip):
             self._observe_rejection(req, "security_rate_limit")
             return True
         return False
 
-    def _log_security_event(self, level: int, event: str, *, req: Request) -> None:
+    def _log_security_event(
+        self,
+        level: int,
+        event: str,
+        *,
+        req: Request,
+        exc: BaseException | None = None,
+        outcome: str | None = None,
+    ) -> None:
         """Record bounded security metrics independently of whether event logging is enabled."""
         if self._metrics is not None:
             if event in {"metrics-auth-failed", "metrics-auth-throttled"}:
@@ -2182,11 +2786,22 @@ class Flasgo(RouteDecorators):
             self._logger,
             level,
             event,
+            exc_info=exc,
             request_id=req.request_id,
             method=req.method,
-            route=req.scope.get("route_template", req.path),
+            route=self._route_label(req),
             client=req.client_ip,
+            outcome=outcome,
         )
+
+    def _route_label(self, req: Request) -> str:
+        """Return a request's route for logs. The path itself may contain a secret, such as a password reset token."""
+        known = req.scope.get("route_template")
+        if known is not None:
+            return str(known)
+        if req.path in {self.settings.DOCS_PATH, self.settings.OPENAPI_PATH, self.settings.METRICS_PATH}:
+            return req.path
+        return self._otel_route_template(req.path) or "<unmatched>"
 
     def _observe_rejection(self, req: Request, reason: str) -> None:
         """Count each rejection reason once per HTTP request, excluding scrapes and WebSocket upgrades."""
@@ -2211,13 +2826,54 @@ class Flasgo(RouteDecorators):
         permission: PermissionLike,
         req: Request,
         current_user: User,
-    ) -> bool:
+    ) -> bool | None:
+        """Return whether a permission allows the user, or ``None`` if a service that the check needs is unreachable."""
         try:
-            check = permission.has_permission(req, current_user) if isinstance(permission, Permission) else permission(req, current_user)
-            return bool(await _maybe_await(check))
-        except Exception:
-            self._log_security_event(logging.ERROR, "permission-check-error", req=req)
-            return False
+            if type(permission) in _BUILTIN_PERMISSIONS:
+                # These only compare values already in memory, so a worker thread would add cost for no benefit.
+                return bool(cast(Permission, permission).has_permission(req, current_user))
+            check = permission.has_permission if isinstance(permission, Permission) else permission
+            answer = await request_thread(req).call(check, req, current_user)
+            if returned_status(answer) is not None or isinstance(answer, BaseException):
+                # Meant as a refusal, but every object like this is true.
+                name = getattr(permission, "__qualname__", type(permission).__qualname__)
+                raise TypeError(f"The permission {name!r} returned {type(answer).__name__!r}. Return False, or raise HTTPException.")
+            return bool(answer)
+        except Exception as exc:
+            self._log_security_event(logging.ERROR, "permission-check-error", req=req, exc=exc)
+            allowed = None if self._is_outage_for(req, exc) else False
+            release_traceback(exc)
+            return allowed
+
+
+# Browsers ignore longer cookies without an error, so changes to the session would be lost.
+_MAX_BROWSER_COOKIE_BYTES = 4_096
+_RATE_LIMIT_HEADERS = "flasgo.rate_limit_headers"
+_BRACE_PARAMETER_RE = re.compile(r"\{[A-Za-z_]\w*(:\w+)?\}")
+
+
+def _check_permission(permission: PermissionLike) -> None:
+    """Reject a permission that can never run, such as the endpoint itself when ``@app.authorize`` lacks its parentheses."""
+    check = permission.has_permission if isinstance(permission, Permission) else permission
+    if is_served(permission):
+        name = getattr(permission, "__name__", type(permission).__name__)
+        raise TypeError(f"{name!r} is an endpoint, not a permission. Write @app.authorize() with parentheses.")
+    if inspect.isclass(check) or inspect.isclass(permission) or not callable(check):
+        raise TypeError(f"Permissions must be instances or functions, not {permission!r}. Create one, as in IsAuthenticated().")
+    reject_dependencies(check, "permission")
+    try:
+        signature = inspect.signature(check, follow_wrapped=False, annotation_format=Format.FORWARDREF)
+        if any(item.kind in {item.VAR_POSITIONAL, item.VAR_KEYWORD} for item in signature.parameters.values()):
+            # A decorator that forwards everything would hide that the function inside is an endpoint.
+            signature = inspect.signature(check, annotation_format=Format.FORWARDREF)
+        signature.bind(None, None)
+    except ValueError:  # Some built-in callables have no signature.
+        return
+    except TypeError as exc:
+        name = getattr(permission, "__name__", type(permission).__name__)
+        raise TypeError(
+            f"The permission {name!r} must accept (request, user). If it is an endpoint, write @app.authorize() with parentheses."
+        ) from exc
 
 
 def _normalize_auth_identity(identity: AuthIdentity) -> AuthResult:
@@ -2232,6 +2888,10 @@ def _single_cookie_value(req: Request, name: str) -> str | None:
     """Return one unambiguous wire-level cookie value."""
     values = req.cookie_values(name)
     return values[0] if len(values) == 1 else None
+
+
+def _was_emptied(current: Session, before: Session | None) -> bool:
+    return before is not None and bool(before.data) and current.modified and not current.data
 
 
 def _copy_session(current: Session) -> Session:
@@ -2288,6 +2948,10 @@ def _is_final_status(status_code: object) -> bool:
     return isinstance(status_code, int) and not isinstance(status_code, bool) and 200 <= status_code <= 599
 
 
+def _denies_handshake(exc: Exception) -> TypeIs[HTTPException]:
+    return isinstance(exc, HTTPException) and _is_final_status(exc.status_code) and exc.status_code >= 400
+
+
 def _http_exception_response(status_code: int, detail: str) -> Response:
     """Build the plain-text response for an HTTP error status, leaving 204 and 304 responses bodiless."""
     if not status_allows_body(status_code):
@@ -2324,29 +2988,6 @@ def _auth_denial_response(denial: _AuthDenial) -> Response:
     return _permission_denied_response(denial.user, challenge=denial.challenge)
 
 
-def _websocket_parameter(endpoint: WebSocketEndpoint) -> str | None:
-    """Find, once at registration, the handler parameter that receives the connection.
-
-    That is a parameter named ``websocket`` or one annotated as :class:`WebSocket` (including ``Annotated``).
-    Annotations are read with ``FORWARDREF`` so names imported only for type checking do not fail at runtime.
-    """
-    parameters = inspect.signature(endpoint, annotation_format=Format.FORWARDREF).parameters
-    if "websocket" in parameters:
-        return "websocket"
-    target = inspect.unwrap(endpoint)
-    try:
-        hints = get_type_hints(target, include_extras=True)
-    except NameError, TypeError:
-        hints = get_type_hints(target, include_extras=True, format=Format.FORWARDREF)
-    for name in parameters:
-        annotation = hints.get(name)
-        if get_origin(annotation) is Annotated:
-            annotation = get_args(annotation)[0]
-        if annotation is WebSocket or annotation == "WebSocket" or getattr(annotation, "__forward_arg__", None) == "WebSocket":
-            return name
-    return None
-
-
 def _most_restrictive(decisions: Sequence[RateLimitDecision]) -> RateLimitDecision | None:
     """Pick the allowing decision with the fewest remaining requests (then the longest wait) for response headers."""
     if not decisions:
@@ -2372,10 +3013,3 @@ def _permission_denied_response(user: User, *, challenge: str | None) -> Respons
         "Forbidden. The authenticated user does not have permission to access this route.",
         status_code=403,
     )
-
-
-async def _maybe_await[T](value: T | Awaitable[T]) -> T:
-    # inspect.isawaitable() does not narrow for type checkers, hence the casts.
-    if inspect.isawaitable(value):
-        return await cast(Awaitable[T], value)
-    return cast(T, value)

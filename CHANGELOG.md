@@ -4,28 +4,277 @@
 
 ### Added
 
+- `SYNC_WORKER_THREADS` (default `40`) limits how many requests in one app run synchronous code at the same time.
+- `flasgo check --deploy` reports a missing `SECRET_KEY` (`FG012`) and settings that look misspelled (`FG013`), such as
+  `SESSION_COOKIE_SAMESITE`. Both are logged at startup too. A deployment check that passed without a key now fails.
+- `flasgo check` reports a `DOCS_AUTH_BACKEND` that is not registered, and routes that break `/openapi.json`.
+- The log tells whether a CSRF check failed because of the origin or the token, warns about session cookies that are too long for
+  browsers, and names routes as the metrics do.
+- `flasgo check --deploy` reports `authorize()` on a function that no route runs (`FG014`), usually because a decorator between the
+  two lacks `functools.wraps`. It is logged at startup too.
+- `WEBSOCKET_SEND_TIMEOUT_SECONDS` (default `20`) limits how long a message to a WebSocket client may wait.
+- `@bp.get("")` on a blueprint with a prefix serves the prefix itself.
 - `python -m benchmarks.requests` measures in-process request overhead with the default security settings, browser-like
   headers, and session and CSRF cookies.
+- `AGENTS.md` with rules for changes to Flasgo, first of all a security check of every fix and feature.
 
 ### Changed
 
+- Synchronous application code now runs in worker threads: plain `def` route and WebSocket handlers, dependency
+  providers (including generator setup and teardown), `before_request` and `after_request` hooks, error handlers,
+  authentication backends, bearer-token validators, and custom permission functions. All sync code in one
+  request runs on the same thread. Review sync code for these effects:
+  - It can run at the same time as other requests, so module-level state it changes needs a lock.
+  - It has no running event loop, so `asyncio.get_running_loop()` and `asyncio.create_task()` raise `RuntimeError`. Use
+    `async def` for that code.
+  - A `ContextVar` token created in sync code can be reset only in sync code, and one created in async code only in async
+    code.
+  - Objects tied to the thread that created them fail in another one. A sqlite3 connection from a `def` dependency raises
+    `sqlite3.ProgrammingError` in an `async def` handler, and one opened when the application starts raises it in every `def`
+    handler. Open a connection per request, with `check_same_thread=False` or in an `async def` dependency if the handler is
+    `async def`. The same goes for `threading.local` data and for asyncio objects such as locks and futures. `signal.signal()`
+    works in the main thread only.
+  - With `ServerSideSessions(MemoryStore())`, parallel requests that change the same session can now get the documented
+    `409` conflict response. Sync handlers in a single process previously ran one after another, which hid the conflict.
+- Repeated `authorize()` calls on one endpoint, or on a wrapper of it, now add up. Previously only one of them applied,
+  so `authorize(IsAuthenticated())` above `authorize(HasScope("admin"))` dropped the scope check. Naming a different
+  backend raises `ValueError`, or stops the application from starting if the wrapper was authorized first. If a wrapper has a route of its own, its requirements apply to that route only, unless the
+  wrapped endpoint has none.
+- `@app.ratelimit` above the route decorator, on a `functools.wraps` wrapper that has no route of its own, now applies to
+  the route decorator directly below that wrapper. Limits on the `__call__` of an object, or on a function served through `functools.partial`, are
+  enforced too. All of these were silently ignored before.
+- Rate limits and failure throttling count an IPv6 client by its /64 network, and IPv4 addresses embedded in IPv6 as
+  IPv4. `max_keys` of `RateLimiter` and `RedisRateLimiter` now applies to each scope instead of to all of them together.
+  While processes with 0.12 and this version share a Redis database, and for one window after that, they do not see everything
+  that the other one counted, so a client can get more than its quota: 0.12 still gives each IPv6 address one of its own, and
+  neither version sees what the other one counted for an IPv6 client. `max_keys` is counted separately.
+- Request JSON containing an unpaired surrogate, such as `"\ud800"`, is rejected with `400` (close code `1007` on a
+  WebSocket).
+- Request JSON with a number out of range, such as `1e999`, or nested more than 128 levels deep is rejected with `400` too.
+  For a field typed `float`, `1e999` used to give `422`.
+- Responses with a `response_model` may nest four times as deep as `MAX_VALIDATION_DEPTH`. `EventSourceResponse` and
+  `NDJSONResponse` use the same limits as `response_model`, and send items longer than `max_chunk_bytes` in several chunks
+  instead of ending the stream.
+- Keyword arguments bound with `functools.partial` can no longer be set by the client, on endpoints as well as dependencies.
+  Only a parameter in the route's own path still takes precedence over one bound on the endpoint.
+- `authorize()` and `ratelimit()` raise `TypeError` on objects that cannot be called, such as a `property`. `authorize()` also
+  does so for a permission that does not accept `(request, user)`, which includes `@app.authorize` without parentheses.
+- Requests with several `Authorization` headers are not authenticated by `bearer_token_backend()` and `jwt_backend()`.
+- Outbound URLs whose host has more than 256 addresses are rejected, and so is the Azure platform address `168.63.129.16`.
 - Requests take less framework time. Response header and cookie validation, host checks, route lookup, cookie parsing,
-  CORS origin parsing, and the setup of unused dependency scopes are cheaper; no check was removed.
-- Typed request bodies and `response_model` projection are faster, most of all for lists of models. Validation limits and
-  error output are unchanged.
+  CORS origin parsing, and the setup of unused dependency scopes are cheaper; no check was removed. Compared with 0.12.0, a
+  simple request to an `async def` handler takes about 15 to 35% less time. One to a `def` handler that does almost nothing
+  takes about 20% longer, because it moves to a worker thread and back.
+- Typed request bodies and `response_model` projection are faster, most of all for lists of models. Plain data in a
+  `response_model` is no longer copied value by value.
 - Multipart parsing copies uploaded data once instead of twice.
-- Static files smaller than 64 KiB are opened, read, and closed in one worker-thread call. If the first read of a static
-  file fails, the request now fails before a response is started, as it already did when the file could not be opened.
+- Static files up to 64 KiB are opened, read, and closed in one worker-thread call. If the first read of a static file
+  fails, the request now fails before a response is started, as it already did when the file could not be opened.
 - WebSocket, SSE, and NDJSON messages reuse JSON encoders and decoders.
 - In-process rate limit checks are faster for clients with a long request history. A rule looks back no further than its own
   limit, so a low limit stays cheap in a `scope` shared with rules that keep many more requests.
 - Applications with many routes start faster.
+- `date`, `datetime`, and `UUID` text longer than 64 characters is rejected, and unknown fields beyond 32 per object
+  count toward `MAX_VALIDATION_WORK`.
+- Outbound URLs with a backslash or a space in the host or credentials, or with an IPv6 zone ID, are rejected.
+  Credentials in the pinned URL are percent-encoded.
+- Flasgo adds session cookies, CSRF cookies, and security headers to a copy of the returned `Response`, unless its class
+  overrides `send()`. A `Response` object that an application returned more than once used to send one client's session
+  cookie to the next.
+- Synchronous template rendering with `enable_async=True` now works inside plain `def` handlers, which previously
+  returned HTTP 500.
+- If the server cannot take a WebSocket message within 20 seconds, usually because the client does not read and the buffers are
+  full, the client counts as disconnected: the send raises `WebSocketDisconnect`, and so does a handler that is waiting for that
+  client. Raise `WEBSOCKET_SEND_TIMEOUT_SECONDS` if you send large messages over slow connections.
+- After Ctrl+C the development server waits at most 3 seconds for open requests, such as event streams, and then runs the
+  application's shutdown code. SIGTERM still waits for all requests.
+- Security and error logs name the route instead of the path, which can contain a secret such as a password reset token.
+- A status below 200 is refused for a `Response`. Clients kept waiting for another response.
+- Mistakes that had no effect, or failed on every request, now raise `TypeError` when the application starts:
+  `@app.errorhandler(404)`, `@app.get` without parentheses, models, dictionaries, and `UploadedFile` parameters without
+  `Body()` or `Form()`, settings or `SecurityConfig` values of the wrong type such as `ALLOWED_HOSTS="localhost"` or a `Decimal` limit, and instances of a `Settings` subclass that
+  lacks `@dataclass`.
+- **Breaking:** these uses of authorization had no effect and are now errors. Applications that contain them were less protected
+  than they looked, and need a change before they start:
+  - `authorize()` on a function used through `Depends()`, unless every endpoint that uses it requires the same permissions with
+    the same backend. Startup fails with a message that names the dependency and the route. Without a startup event, every
+    request fails. `flasgo check` reports it too. Apply `authorize()` to the endpoint instead.
+  - `authorize()` on a `before_request` hook, which looks as if it protects the whole application. It fails in the same way.
+    Authorize the endpoints, or register them on a `Blueprint` with `permissions=[...]`. The same goes for `after_request` hooks,
+    error handlers, authentication backends, and permissions.
+  - `Blueprint(backend=...)` with a route that has no permission. `register_blueprint()` raises `ValueError`. Add
+    `permissions=[IsAuthenticated()]`, authorize the route, or register it with `public=True`. A nested blueprint needs
+    `backend=...` next to its `permissions`, because it does not take over the backend of its parent.
+  - `authorize()` of another application on a route, dependency, or `before_request` hook, for example in a blueprint that is
+    registered on two applications. The second one does not start unless it requires the same permissions itself. Authorize
+    the endpoint with each application. `public=True` or `authorize(AllowAny())` says that everyone may call it there.
+  - `Depends()` on a parameter that a decorator's `__signature__` leaves out, or on an attribute that a class does not take in its
+    constructor, usually because `@dataclass` is missing. The same goes for the class of a view whose methods are routes.
+    Registration raises `TypeError`. If the decorator or the class provides the value itself, annotate it without `Depends()`.
+  - `Depends()` on a field of a `Body()` or `Form()` model. The client could set the value. Take it as a parameter of the
+    endpoint instead.
+  - `Depends()` on a parameter of a hook, error handler, authentication backend, or permission function.
+  - `authorize()` on a blueprint's function after `register_blueprint()`, unless the function has another route in the application.
+    The blueprint route stayed open. Call `authorize()` first.
+  - `authorize()` on a wrapper of an endpoint with a different backend than the endpoint, whichever of them comes first.
+- **Breaking:** a permission function that returns a `Response`, an exception, or a `(body, status)` tuple denies access and logs an
+  error. All of these are true, so they granted access. A dependency that returns an error response, or an `HTTPException`,
+  which nothing receives, stops the request too. Use `abort()` there.
+- **Breaking:** an `async def` rate-limit `key_func` raises `TypeError`. Its limits counted wrongly.
+- **Breaking:** `float("inf")` is refused for `MAX_FORM_FIELDS`, `MAX_MULTIPART_PARTS`, and the `MAX_VALIDATION_*` settings, where
+  it had no effect and the default applied. Set a large number instead. It still means "no limit" for the size, rate, and timeout
+  settings that accepted it before. NaN and negative infinity are refused everywhere.
+- Limits written as a `float`, such as `5e6`, are used. `MAX_REQUEST_BODY_BYTES` was not enforced then, and for form fields,
+  multipart parts, and validation the default applied.
+- If several applications share a `JinjaTemplates` object, `url_for` in a template builds the URLs of the application that handles
+  the request or renders the template. `Flasgo(templates=...)` adds `url_for` to templates that have none.
+- Routes with `{braces}`, and routes added to a blueprint that is already registered, cause a `RuntimeWarning`.
+- Static text files that are UTF-8 are sent with `charset=utf-8`. As before, there is no charset for files that are not, that name
+  another encoding themselves, as in `<meta charset="windows-1252">`, that are compressed, or that are larger than 1 MiB. To find
+  out, the first request for each version of an uncompressed text file of up to 1 MiB reads it, even a `HEAD` request.
+- Several routes for one path can share a name, so `url_for("login")` works with separate `GET` and `POST` routes.
+- `abort()` before `accept()` refuses a WebSocket with that status. It was logged as an error and sent as `500`.
+- Response headers in the test client are case-insensitive.
+- Required request parameters and model fields with a type that no request can provide, such as `Decimal` or `TypedDict`,
+  raise `TypeError` at registration. They rejected every request before. `NewType`, `Final`, `frozenset`, `Sequence`,
+  `type` aliases, and `dict[Any, ...]` are now supported.
+
+### Fixed
+
+- A static file that is overwritten with a shorter one while it is downloaded no longer leaves the client waiting and the server
+  unable to shut down. If the file grows, the client gets the announced length.
+- `websocket.deny()` with a `Content-Type` header refuses a WebSocket with that status. The server sent nothing.
+- Rate-limit headers no longer stay on a `Response` object that a handler returns again.
+- A `<float:...>` path parameter with too many digits does not match, instead of becoming infinity.
+- WebSocket handlers that only send end when the test client leaves, as on a real server.
+- `Blueprint(dependencies=...)` and `rate_limits` accept iterators. Their guards were dropped without an error.
+- A blocking call in synchronous application code no longer stops the server from handling other requests. Previously it
+  ran on the event loop, so four concurrent requests to a handler that blocked for 0.5 seconds took 2 seconds.
+- Unhandled exceptions are logged with their traceback. The log contained only an event name, although the `500` response
+  refers to it. Lifespan, WebSocket, and background task failures log theirs at `ERROR` instead of `DEBUG`.
+- Telemetry is flushed at shutdown even if the application's own shutdown code fails.
+- Sending to a WebSocket whose client has left raises `WebSocketDisconnect` instead of `RuntimeError`, so one client leaving
+  no longer breaks a broadcast to the others. The same applies if the server closed it in another task. Only the task that
+  called `close()` still gets `RuntimeError`.
+- An error handler may return an `HTTPException`, which is sent with its own status.
+- An exception object that an application raises again and again, such as one defined at module level, no longer gets slower and
+  larger to log with each request, and no longer keeps the data of all of them in memory.
+- An event source that yields once more after it was cancelled no longer keeps the request open for `cleanup_timeout`.
+- WebSocket handlers can be `functools.partial` or callable objects. Every connection to them was denied with `500`.
+- `EventSourceResponse` runs its source in one task. `asyncio.timeout`, task groups, and context variables did not work
+  across a `yield`.
+- More than 256 streams can end at the same moment without being logged as failed and losing their background tasks.
+- Connection errors and timeouts in an authentication backend or permission check no longer count as failed logins, which
+  locked out valid clients after the service recovered. A permission check of a client without a valid credential still
+  counts, and so do errors that a client can cause: a request body that does not arrive, and an outbound URL that is refused.
+- `current_user`, `session`, and `request` compare equal to the objects they stand for, and a session compares equal to a
+  mapping with the same content.
+- A dependency given as a bound method runs once per request, and one given as an unhashable object, such as a dataclass
+  instance, no longer returns `500`.
+- `/openapi.json` no longer returns `500` for enum or literal values that JSON cannot represent, which are converted or left
+  out, or for unions with unhashable `Annotated` metadata.
+- An `after_request` hook that returns nothing keeps the response. It replaced every response with an empty `204`.
+- `redirect()` percent-encodes non-ASCII targets, which led to a wrong URL or a `500`.
+- Rate limits that share a `scope` but use different windows count all requests in the longest window, also before the route
+  with that window is called.
+- `resolve_outbound_url()` uses the first address the resolver returns. It often chose IPv6 on machines without IPv6.
+- `request.headers`, `WebSocket.headers`, and `UploadedFile.headers` are case-insensitive.
+- `form["name"]` for a missing field returns `400` instead of `500`. It still raises a `KeyError`.
+- A file sent for a text field of a form model is rejected instead of being ignored.
+- The test client raises `RuntimeError` when a response breaks off, instead of returning the part that was sent.
+- The development server no longer restarts when the application writes to a SQLite database or log file.
+- The Quick start example in the README runs without a `static` folder.
+- A response header value that starts or ends with a space is trimmed. Servers closed the connection without an answer, which
+  a client could cause if the value came from the request.
+- Ctrl+C runs the application's shutdown code with `--reload` too, and the development server stops without tracebacks.
+- Template errors are logged with `DEBUG=True` as well, and changed templates are loaded again.
+- `flasgo db init` creates the folder of its configuration file, and `flasgo db downgrade --sql` works without a revision.
+- Dictionaries that contain a `date`, `datetime`, `UUID`, enum, or set can be returned, as dataclasses already could.
+- API documents describe `-> Response | dict[...]`, `-> str | dict[...]`, and `response_model=str` as they are sent.
+- The test client keeps cookies with quotes or non-ASCII characters, as browsers do.
 
 ### Security
 
-- Cleaning an uploaded file's name takes linear time. A multipart body under the default size limit, with crafted names
-  that alternated spaces and dots, could previously block the event loop for a few hundred milliseconds. Keep
+- Parallel requests can no longer test more credentials than `SECURITY_FAILURE_RATE_LIMIT` allows. The limit was checked
+  before authentication and failures were recorded afterwards, so with a backend that waits for I/O every request sent in
+  parallel passed the check. Such attempts now wait while unfinished ones could use up the client's remaining failures.
+- `Depends()` and other markers are no longer ignored on callable objects, `functools.partial` endpoints, and class
+  dependencies in modules with `from __future__ import annotations`, on class dependencies whose class annotates an
+  attribute of the same name, or behind a `type` alias. A guard such as `Depends(require_admin)` was skipped, or its value
+  could be set in the URL. A parameter annotation that cannot be resolved now raises `TypeError` at registration. The only
+  exception is `request: Request`, but not under another name or as a subclass.
+- `Depends()` in a `__signature__` set by a decorator is no longer ignored if the wrapped function annotates the same parameter
+  without it. If a parameter is annotated with two different dependencies, for example in a class and in its constructor,
+  registration fails.
+- `Depends()` is rejected with `TypeError` where it was silently ignored: on WebSocket handlers, on `**kwargs`, in the
+  `__call__` of a class-based decorator if the endpoint lacks the parameter, without the parentheses, and as the annotation
+  itself instead of in `Annotated`. `Header`, `Cookie`, `Body`, and `Form` need the parentheses too.
+- Returning `(response, status, headers)` no longer changes the `Response` object, which leaked the status and headers to
+  other clients if the application returned it again.
+- Clearing the session takes effect when the handler returns a response with `allow_public_cache=True`. Such a logout was
+  dropped before. Other session changes on these responses are still dropped, and now logged.
+- `authorize()` on a method or on an object's `__call__` is no longer ignored. Routes served by a bound method, callable
+  object, or `functools.partial` were reachable without authentication, over HTTP and WebSocket.
+- `is_safe_redirect_target()` rejects surrounding whitespace. A target such as `" ///evil.example"` passed the check but
+  sent browsers to another site.
+- The SSRF guard rejects over-long hostnames before encoding them. A 12 KB URL blocked the event loop for about 2.5
+  seconds.
+- With `SSRF_ALLOW_USERINFO=True`, a backslash in the credentials no longer lets clients such as `requests` connect to a
+  different host than the one checked.
+- An IPv6 zone ID can no longer match a `.example.com` entry in `SSRF_ALLOWED_HOSTS`.
+- DNS lookups that timed out in `aresolve_outbound_url()` no longer hold up static files, metrics, or an unlimited queue
+  of later lookups. They run in their own threads.
+- Request models with a `set[UUID]` or `set[int]` field no longer take quadratic time for items chosen to collide. A 320 KB
+  request blocked the event loop for about 3 seconds.
+- Long or numerous unknown fields, and long date, datetime, or UUID text, no longer bypass `MAX_VALIDATION_WORK` in recursive
+  union models.
+- Another website, or a page on another subdomain, can no longer lock a visitor out of authorized routes by loading them, or
+  `/metrics`, 50 times. Failures that the browser marks as coming from elsewhere are limited separately, at half of
+  `SECURITY_FAILURE_RATE_LIMIT`. Those without a credential do not affect visitors who follow a link, and a permission denied to
+  a signed-in user affects only links to that route. The README lists the cases that remain. A client that forges the header
+  can test up to twice as many bearer tokens per minute as before, and at most two and a half times as many cookies. A
+  signed-in user who does so gets a separate, halved limit for each route whose permission checks a second secret.
+- `authorize()` on a `functools.partial` is no longer lost when the result is bound again with `functools.partial`. The route
+  was served to everyone. It is no longer lost on a `functools.partialmethod` of an authorized function either, or on a
+  subclass of an authorized class that is itself the endpoint.
+- `authorize()` and `ratelimit()` above a wrapper now reach a route that serves an unhashable object, such as a `@dataclass`
+  instance, or one without weak references.
+- One client can no longer end a WebSocket broadcast for the others by sending an invalid, too large, or too frequent
+  message, by not answering pings, or by making its own handler fail or return. Sending to such a client raised `RuntimeError`
+  instead of `WebSocketDisconnect`.
+- An `HTTPException` object that an application raises or returns repeatedly no longer keeps data of every request in memory.
+- One IPv6 host or network can no longer fill the rate-limit table and block every other client, or avoid the failure throttle
+  by changing its address. When a scope of `RateLimiter` or `RedisRateLimiter` is full, new clients are counted by their /24 or
+  /48 network instead of being refused. These requests still count once there is room for the client itself.
+- The failure throttle still limits new clients when its table is full. It stopped limiting them before.
+- Cookie names are trimmed of spaces and tabs only, so a cookie such as `\xa0__Host-session` can no longer pass for
+  `__Host-session`.
+- One client can no longer end other clients' event streams, or make a shared JSON response fail, with a value that request
+  parsing accepted: an unpaired surrogate, a number such as `1e999`, a text over 64 KiB, a long list, or deep nesting.
+- A client can no longer replace an argument that `functools.partial` fixes. With
+  `Depends(partial(require_role, role="admin"))`, adding `?role=viewer` to the URL passed the check.
+- A returned `HTTPException` is sent with its own status. `return HTTPException(403)` sent `200` and the exception as JSON.
+- Clearing the session before `abort()` logs the visitor out. The change was dropped, so the session stayed valid.
+- `HasScope("admin")` no longer accepts a user whose `scopes` is the string `"non-admin"`. Scopes given as one string are now
+  compared word by word.
+- Two decorators that add a guard to the same parameter are told apart in more cases, for example if the role is held in a
+  `NamedTuple`, a string subclass, or another dependency.
+- Unknown charset names in a request no longer make Python search for a module each time, and upload filenames are cleaned in
+  one pass. A 1 MB request with thousands of them blocked the event loop for one to three seconds. Keep
   `MAX_REQUEST_BODY_BYTES` as low as the application allows: parsing other crafted multipart headers is linear but not free.
+- A request model with a name that is unknown at runtime is no longer resolved again for every object in the request.
+- Exception text in the text log cannot send control sequences to a terminal, and tracebacks of rejected outbound URLs do not
+  contain the credentials in the URL.
+- `authorize()` above `@classmethod`, or on a class below `@dataclass(slots=True)` or `attrs.define`, is no longer ignored. These
+  routes were public.
+- `authorize()` is no longer lost with class-based decorators that define `__get__`: on a method above or below one, on the class
+  of the method, or on the decorator's own `__call__` or class. The same goes for subclasses of `functools.partial`. These routes
+  were public too. A plain method now also takes over
+  the authorization of an authorized wrapper of it in the same class, as functions already did, unless its route is
+  `public=True`.
+- A guard in `Depends()` can no longer be dropped without an error by a decorator that sets `__signature__`, or by a class that
+  lacks `@dataclass`, and a route can no longer be public in one application because only another one authorized it. See the
+  breaking changes above.
 
 ## [0.12.0] - 2026-11-17
 

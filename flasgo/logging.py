@@ -2,12 +2,15 @@ import json
 import logging
 import re
 from datetime import UTC, datetime
+from itertools import chain
 from typing import Any, TextIO, override
 
 from ._otel import current_trace_ids
 
 _FIELD_RE = re.compile(r"[^a-zA-Z0-9_.:/@+\\-]")
 _OWNED_HANDLER = "_flasgo_owned_handler"
+_CONTROL_CHARACTER_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_ROUTE_PARAMETER_RE = re.compile(r"(<[A-Za-z0-9_:]{1,100}>)")
 _STANDARD_RECORD_FIELDS = frozenset(logging.makeLogRecord({}).__dict__)
 
 
@@ -40,6 +43,15 @@ class FlasgoJSONFormatter(logging.Formatter):
         return json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str, allow_nan=False)
 
 
+def _indent_continuation(text: str) -> str:
+    """Make sure that text inside an exception message cannot look like another log record.
+
+    Every line but the first is indented, and control characters are escaped, since a terminal would let them move the
+    cursor or erase lines.
+    """
+    return "\n  ".join(_CONTROL_CHARACTER_RE.sub(lambda match: f"\\x{ord(match[0]):02x}", line) for line in text.splitlines())
+
+
 class _FlasgoTextFormatter(logging.Formatter):
     @override
     def format(self, record: logging.LogRecord) -> str:
@@ -64,9 +76,9 @@ class _FlasgoTextFormatter(logging.Formatter):
         if record.exc_info and not record.exc_text:
             record.exc_text = self.formatException(record.exc_info)
         if record.exc_text:
-            line = f"{line}\n{record.exc_text}"
+            line = f"{line}\n{_indent_continuation(record.exc_text)}"
         if record.stack_info:
-            line = f"{line}\n{self.formatStack(record.stack_info)}"
+            line = f"{line}\n{_indent_continuation(self.formatStack(record.stack_info))}"
         return line
 
 
@@ -99,12 +111,81 @@ def configure_logging(
     return logger
 
 
+_ANSWERED = "__flasgo_answered__"
+
+
+def release_traceback(exc: BaseException, *, chain: bool = True) -> None:
+    """Drop the frames that an exception keeps alive, once it has been logged or answered and nothing else needs them.
+
+    An application may raise one object again and again. Python adds the frames of each time to it, so logging its traceback
+    would take longer for every request. ``chain`` tells whether nothing else needs its causes either.
+    """
+    BaseException.with_traceback(exc, None)  # Assigning the attribute fails for a frozen dataclass.
+    if chain:
+        _release_reused_causes(exc)
+
+
+def was_answered(exc: BaseException) -> bool:
+    """Return whether an exception object was raised for an earlier request too, and hide the mark from the application."""
+    return exc.__dict__.pop(_ANSWERED, None) is not None
+
+
+def release_reused_traceback(exc: BaseException, *, reused: bool) -> None:
+    """Do the same for an exception that the application may still use, but only if it is ``reused`` for each request."""
+    if reused:
+        release_traceback(exc)
+    else:
+        _release_reused_causes(exc)
+    _mark_answered(exc)
+
+
+def _mark_answered(exc: BaseException) -> None:
+    """Remember how many frames an exception has. If there are more the next time, it was raised again."""
+    exc.__dict__[_ANSWERED] = _frame_count(exc)
+
+
+def _frame_count(exc: BaseException) -> int:
+    count, current = 0, exc.__traceback__
+    while current is not None:
+        count, current = count + 1, current.tb_next
+    return count
+
+
+def _release_reused_causes(exc: BaseException) -> None:
+    for item in _causes(exc):
+        known = item.__dict__.get(_ANSWERED)
+        # An application may also keep one exception and only name it as the cause of others. That adds no frames.
+        if known is not None and _frame_count(item) > known:
+            BaseException.with_traceback(item, None)
+        _mark_answered(item)
+
+
+def _causes(exc: BaseException) -> list[BaseException]:
+    """Return the exceptions that a log entry about ``exc`` shows as well, up to a limit: a group can have any number."""
+    found: dict[int, BaseException] = {}
+    pending = [exc]
+    while pending:
+        current = pending.pop()
+        members = current.exceptions if isinstance(current, BaseExceptionGroup) else ()
+        for item in chain((current.__cause__, current.__context__), members):
+            if item is None or item is exc or id(item) in found:
+                continue
+            found[id(item)] = item
+            if len(found) == 64:
+                return list(found.values())
+            pending.append(item)
+    return list(found.values())
+
+
 def log_event(
     logger: logging.Logger,
     level: int,
     event: str,
+    *,
+    exc_info: BaseException | None = None,
     **fields: object,
 ) -> None:
+    """Log a named event with bounded, sanitized fields, and the traceback of ``exc_info`` if given."""
     if not logger.isEnabledFor(level):
         # Skip sanitizing fields for records that would be discarded (for example before configure_logging).
         return
@@ -118,5 +199,7 @@ def log_event(
         if isinstance(value, (int, float, bool)):
             safe_fields[key] = value
         else:
-            safe_fields[key] = sanitize_log_value(value)
-    logger.log(level, safe_fields["event"], extra=safe_fields)
+            # A route's own "<name>" parameters, as metrics label them. Paths of unknown routes come from the client.
+            parts = _ROUTE_PARAMETER_RE.split(str(value)) if key == "route" else [value]
+            safe_fields[key] = "".join(part if index % 2 else sanitize_log_value(part) for index, part in enumerate(parts))[:256]
+    logger.log(level, safe_fields["event"], extra=safe_fields, exc_info=exc_info)

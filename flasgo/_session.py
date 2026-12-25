@@ -28,7 +28,7 @@ def hmac_digest(secret: str, payload: bytes) -> str:
     return b64encode(digest)
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)  # MutableMapping compares sessions with other mappings by content.
 class Session(MutableMapping[str, Any]):
     """Mutable session mapping that tracks whether it needs to be persisted."""
 

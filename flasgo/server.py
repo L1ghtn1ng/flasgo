@@ -1,13 +1,15 @@
 import asyncio
 import os
+import re
 import shlex
 import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from types import FrameType
 from typing import TYPE_CHECKING, Any
 
 import uvicorn
@@ -20,7 +22,21 @@ if TYPE_CHECKING:
 
 type ReloadChanges = set[tuple[Change, str]]
 _RELOAD_ENV = "FLASGO_RUN_MAIN"
+# Below the 5 seconds that the reloader gives its child each time before it sends another signal or kills it.
+_INTERRUPT_GRACE_SECONDS = 3
 _WATCHFILES_MISSING = "Reload support requires the 'watchfiles' package. Install project dependencies and retry."
+
+
+# Files that a running application writes itself. Restarting for them would lose in-memory state on every write.
+_RUNTIME_FILE_RE = re.compile(r"\.(?:(?:db3?|sqlite3?)(?:-(?:journal|wal|shm))?|log(?:\.\d+)?)$", re.IGNORECASE)
+
+
+def _reload_filter() -> Callable[[Change, str], bool]:
+    """Extend the default watch filter, which skips caches and editor files, with databases and logs."""
+    from watchfiles import DefaultFilter
+
+    default = DefaultFilter()
+    return lambda change, path: default(change, path) and _RUNTIME_FILE_RE.search(path) is None
 
 
 async def run_dev_server(
@@ -54,14 +70,27 @@ async def run_dev_server(
         # The legacy "websockets" implementation is deprecated; sansio still supports the websocket.http.response
         # extension that WebSocket.deny() relies on.
         ws="websockets-sansio",
-        ws_max_size=websocket_max_message_bytes,
+        # The websockets library takes whole numbers only, but a setting can be a float, such as 5e6 or infinity.
+        ws_max_size=int(min(websocket_max_message_bytes, sys.maxsize)),
         ws_ping_interval=20.0,
         ws_ping_timeout=20.0,
         ws_per_message_deflate=False,
         limit_concurrency=limit_concurrency,
         server_header=False,
     )
-    await uvicorn.Server(config).serve()
+    server = uvicorn.Server(config)
+    handle_exit = server.handle_exit
+
+    def stop(sig: int, frame: FrameType | None) -> None:
+        if sig == signal.SIGINT:
+            # Otherwise an open event stream would keep the server running for good, and the shutdown code would not run.
+            config.timeout_graceful_shutdown = _INTERRUPT_GRACE_SECONDS
+        handle_exit(sig, frame)
+
+    server.handle_exit = stop
+    # A second Ctrl+C, for example from both the terminal and the reloader, is raised here after the shutdown is complete.
+    with suppress(KeyboardInterrupt):
+        await server.serve()
 
 
 def run_with_reload(
@@ -84,6 +113,7 @@ def run_with_reload(
             target=command,
             target_type="command",
             callback=log_reload_changes,
+            watch_filter=_reload_filter(),
             ignore_permission_denied=True,
         )
 
@@ -101,16 +131,18 @@ async def arun_with_reload(
         from watchfiles import awatch
     except ImportError as exc:
         raise RuntimeError(_WATCHFILES_MISSING) from exc
+    watch_filter = _reload_filter()
 
-    with _reload_environment(reload_dirs) as (watch_paths, command), _cancel_on_sigterm():
+    with _reload_environment(reload_dirs) as (watch_paths, command), _cancel_on_sigterm() as sigterm:
         process = await _start_reload_child_async(command)
         try:
-            async for changes in awatch(*watch_paths, ignore_permission_denied=True):
+            async for changes in awatch(*watch_paths, watch_filter=watch_filter, ignore_permission_denied=True):
                 log_reload_changes(changes)
                 await _stop_reload_child_async(process)
                 process = await _start_reload_child_async(command)
         finally:
-            await _stop_reload_child_async(process)
+            # A terminal sends Ctrl+C to the child too. A second signal would make it skip the application's shutdown.
+            await _stop_reload_child_async(process, signalled=not sigterm.is_set())
 
 
 async def _start_reload_child_async(command: str) -> subprocess.Popen[bytes]:
@@ -132,9 +164,9 @@ async def _start_reload_child_async(command: str) -> subprocess.Popen[bytes]:
         raise
 
 
-async def _stop_reload_child_async(process: subprocess.Popen[bytes]) -> None:
+async def _stop_reload_child_async(process: subprocess.Popen[bytes], *, signalled: bool = False) -> None:
     """Stop a child off the event loop, finishing even if the caller is cancelled again meanwhile."""
-    await _finish_despite_cancellation(asyncio.ensure_future(asyncio.to_thread(_stop_reload_child, process)))
+    await _finish_despite_cancellation(asyncio.ensure_future(asyncio.to_thread(_stop_reload_child, process, signalled=signalled)))
 
 
 async def _finish_despite_cancellation(cleanup: asyncio.Future[Any]) -> None:
@@ -185,10 +217,17 @@ def _start_reload_child(command: str) -> subprocess.Popen[bytes]:
     return subprocess.Popen(shlex.split(command))  # noqa: S603
 
 
-def _stop_reload_child(process: subprocess.Popen[bytes], *, grace_seconds: float = 5) -> None:
-    """Ask the child to shut down like Ctrl+C would, then kill it if it does not exit in time."""
+def _stop_reload_child(process: subprocess.Popen[bytes], *, grace_seconds: float = 5, signalled: bool = False) -> None:
+    """Ask the child to shut down like Ctrl+C would, then kill it if it does not exit in time.
+
+    ``signalled`` tells that it probably received Ctrl+C already, so it first gets time to act on that.
+    """
     if process.poll() is not None:
         return
+    if signalled:
+        with suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=_INTERRUPT_GRACE_SECONDS + 2)
+            return
     try:
         if os.name == "nt":
             # Windows Popen.send_signal() accepts only SIGTERM and CTRL_* events and raises ValueError for SIGINT;
@@ -211,18 +250,22 @@ def _stop_reload_child(process: subprocess.Popen[bytes], *, grace_seconds: float
 
 
 @contextmanager
-def _cancel_on_sigterm() -> Generator[None]:
-    """Turn SIGTERM (docker stop, IDE stop buttons) into cancellation so reload cleanup runs."""
+def _cancel_on_sigterm() -> Generator[threading.Event]:
+    """Turn SIGTERM (docker stop, IDE stop buttons) into cancellation so reload cleanup runs.
+
+    The event tells whether that happened.
+    """
+    received = threading.Event()
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     installed = False
     if task is not None:
         # Not available on Windows event loops or outside the main thread; the default SIGTERM handling applies.
         with suppress(NotImplementedError, RuntimeError, ValueError):
-            loop.add_signal_handler(signal.SIGTERM, task.cancel)
+            loop.add_signal_handler(signal.SIGTERM, lambda: (received.set(), task.cancel()))
             installed = True
     try:
-        yield
+        yield received
     finally:
         if installed:
             loop.remove_signal_handler(signal.SIGTERM)

@@ -10,6 +10,7 @@ import pytest
 
 from flasgo import NDJSONResponse, Response
 from flasgo._request import _parse_multipart_form, _sanitize_filename
+from flasgo._threads import WorkerThreads
 from flasgo.contracts import ResponseValidationError, project_response
 from flasgo.di import DependencyContext
 from flasgo.ratelimit import RateLimiter, RateLimitRule
@@ -33,9 +34,9 @@ def test_projection_of_non_null_scalars_through_a_union() -> None:
 
 
 def test_projection_limits_apply_to_trailing_scalars() -> None:
-    project_response(list[int], [1, 2], ValidationBudget(max_work=5, max_depth=1))
+    project_response(list[int], [1, 2], ValidationBudget(max_work=3, max_depth=1))
     with pytest.raises(ResponseValidationError):
-        project_response(list[int], [1, 2], ValidationBudget(max_work=4))
+        project_response(list[int], [1, 2], ValidationBudget(max_work=2))
     with pytest.raises(ResponseValidationError):
         project_response(list[int], [1], ValidationBudget(max_depth=0))
 
@@ -43,9 +44,9 @@ def test_projection_limits_apply_to_trailing_scalars() -> None:
 def test_projection_size_limit_applies_to_a_trailing_scalar_after_reuse() -> None:
     shared = [1] * 10  # each reuse adds output nodes but no work, so only the size limit trips
     value = [shared, shared, shared, 1]
-    project_response(list[Any], value, ValidationBudget(max_work=38))
+    project_response(list[Any], value, ValidationBudget(max_work=35))
     with pytest.raises(ResponseValidationError):
-        project_response(list[Any], value, ValidationBudget(max_work=37))
+        project_response(list[Any], value, ValidationBudget(max_work=34))
 
 
 def test_scalar_model_fields_count_one_level_deeper() -> None:
@@ -94,11 +95,11 @@ def test_scope_stacks_accept_cleanup_callbacks_directly() -> None:
         async def close() -> None:
             ran.append(1)
 
-        context = DependencyContext()
+        context = DependencyContext(WorkerThreads().for_request())
         context.request_stack.push_async_callback(close)
         await context.close_request()
 
     asyncio.run(run())
     assert ran == [1]
-    assert copy.copy(DependencyContext()).request_stack is not None
-    assert copy.copy(DependencyContext().request_stack) is not None
+    assert copy.copy(DependencyContext(WorkerThreads().for_request())).request_stack is not None
+    assert copy.copy(DependencyContext(WorkerThreads().for_request()).request_stack) is not None
