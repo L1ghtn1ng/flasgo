@@ -65,7 +65,7 @@ from .debug import Debug
 from .di import DependencyContext, resolve_endpoint_arguments
 from .docs import swagger_ui_response
 from .exceptions import HTTPException, _RequestRejection
-from .logging import configure_logging, log_event, release_reused_traceback, release_traceback, was_answered
+from .logging import AnsweredException, configure_logging, log_event, release_traceback
 from .metrics import Metrics, normalize_http_method
 from .openapi import build_openapi_spec
 from .params import (
@@ -627,8 +627,7 @@ class Flasgo(RouteDecorators):
         req.scope["user"] = User.anonymous()
         user_token = _user_ctx.set(req.scope["user"])
         contexts_reset = False
-        answered: Exception | None = None
-        answered_before = False
+        answered: AnsweredException | None = None
         dependencies = DependencyContext(thread, self._dependency_overrides.get())
         req.scope["flasgo.dependencies"] = dependencies
         try:
@@ -653,12 +652,12 @@ class Flasgo(RouteDecorators):
                     _session_ctx.set(loaded_session)
                 self._move_rate_limit_headers(req, None)
                 await self._close_request_dependencies(req, dependencies, exc)
-                answered_before = was_answered(exc)
+                answered = AnsweredException(exc)
                 response = await self._handle_error(req, exc)
                 if isinstance(exc, HTTPException) and self._find_error_handler(exc) is None:
+                    answered.release()
+                    answered = None
                     release_traceback(exc)
-                else:
-                    answered = exc
                 persist_session = req.scope.pop("flasgo.error_handler_succeeded", False) is True or logged_out
 
             try:
@@ -769,7 +768,7 @@ class Flasgo(RouteDecorators):
                 await self._close_request_dependencies(req, dependencies, sys.exception())
             finally:
                 if answered is not None:  # Its handler and a background task may have reported it.
-                    release_reused_traceback(answered, reused=answered_before)
+                    answered.finish()
                     answered = None  # Its traceback refers to this function, so it would stay until the next garbage collection.
                 thread.close()
                 for observation in req.scope.get("flasgo.background_tasks", {}).values():

@@ -158,11 +158,13 @@
   called `close()` still gets `RuntimeError`.
 - An error handler may return an `HTTPException`, which is sent with its own status.
 - An exception object that an application raises again and again, such as one defined at module level, no longer gets slower and
-  larger to log with each request, and no longer keeps the data of all of them in memory.
+  larger to log with each request, and no longer keeps the data of all of them in memory. While requests that raise it overlap,
+  their error handlers can still read its traceback, which may be the one of another of these requests.
 - An event source that yields once more after it was cancelled no longer keeps the request open for `cleanup_timeout`.
 - WebSocket handlers can be `functools.partial` or callable objects. Every connection to them was denied with `500`.
 - `EventSourceResponse` runs its source in one task. `asyncio.timeout`, task groups, and context variables did not work
   across a `yield`.
+- Reading `EventSourceResponse(...).iterator` directly closes the source at the end. Before, only closing the response did.
 - More than 256 streams can end at the same moment without being logged as failed and losing their background tasks.
 - Connection errors and timeouts in an authentication backend or permission check no longer count as failed logins, which
   locked out valid clients after the service recovered. A permission check of a client without a valid credential still

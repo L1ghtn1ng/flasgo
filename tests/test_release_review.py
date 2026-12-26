@@ -17,7 +17,7 @@ import traceback
 import types
 import weakref
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple, Self, cast
@@ -26,6 +26,7 @@ import attrs
 import pytest
 import uvicorn
 
+import flasgo.logging as logging_module
 import flasgo.staticfiles as staticfiles_module
 import flasgo.streaming as streaming_module
 from flasgo import (
@@ -2072,6 +2073,66 @@ def test_an_answered_http_exception_keeps_its_traceback_for_background_tasks(err
     assert max(frames) <= 2 * frames[0]
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("place", ["itself", "cause"])
+def test_overlapping_requests_leave_a_shared_exception_its_traceback(place: str, asynchronous: bool) -> None:
+    """Nor may one that takes long let the traceback grow with every request that comes meanwhile."""
+    app = _app()
+    shared = LookupError("shared")
+    frames: dict[str, int] = {}
+    waits, go_on = threading.Event(), threading.Event()
+
+    def count(error: BaseException) -> int:
+        return len(traceback.extract_tb(error.__traceback__))
+
+    @app.get("/slow")
+    def slow() -> str:
+        raise shared
+
+    @app.get("/other")
+    def other() -> str:
+        if place == "itself":
+            raise shared
+        try:
+            raise shared
+        except LookupError as error:
+            raise RuntimeError("other") from error
+
+    def report(request: Request, error: Exception) -> str:
+        if request.path == "/slow" and not waits.is_set():
+            frames["before"] = count(error)
+            waits.set()
+            assert go_on.wait(10)
+            frames["after"] = count(error)
+        else:
+            frames["most"] = max(frames.get("most", 0), count(error.__cause__ or error))
+        return "handled"
+
+    async def report_asynchronously(request: Request, error: Exception) -> str:
+        return await asyncio.to_thread(report, request, error)
+
+    for error_type in (LookupError, RuntimeError):
+        app.errorhandler(error_type)(report_asynchronously if asynchronous else report)
+
+    async def main() -> None:
+        async with app.test_client() as client:
+            await client.arequest("GET", "/other")
+            waiting = asyncio.create_task(client.arequest("GET", "/slow"))
+            try:
+                await asyncio.to_thread(waits.wait, 10)
+                for _ in range(20):
+                    assert (await client.arequest("GET", "/other")).text == "handled"
+            finally:
+                go_on.set()
+            assert (await waiting).text == "handled"
+
+    asyncio.run(main())
+    assert 0 < frames["after"] <= 2 * frames["before"]
+    assert frames["most"] <= 2 * frames["before"]
+    assert shared.__traceback__ is None
+    assert not logging_module._uses
+
+
 class _Rejected(HTTPException):
     """Unlike its base class, this one can have weak references."""
 
@@ -2291,6 +2352,116 @@ def test_reading_an_event_stream_to_its_end_leaves_no_task_behind() -> None:
         return len(asyncio.all_tasks())
 
     assert asyncio.run(main()) == 1
+
+
+@pytest.mark.parametrize("ending", ["exhausted", "failed", "invalid event", "reader stops"])
+def test_reading_a_class_based_event_source_directly_closes_it(ending: str) -> None:
+    tasks: list[object] = []
+
+    class Events:
+        started = False
+
+        def __aiter__(self) -> Self:
+            return self
+
+        async def __anext__(self) -> ServerSentEvent:
+            if not self.started:
+                self.started = True
+                tasks.append(asyncio.current_task())
+                return ServerSentEvent(1)
+            if ending == "failed":
+                raise ValueError("bad value")
+            if ending == "invalid event":
+                return cast(ServerSentEvent, "text")
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            await asyncio.sleep(0)
+            tasks.append(asyncio.current_task())
+
+    async def main() -> None:
+        response = EventSourceResponse(Events())
+        iterator = cast(AsyncGenerator[bytes], response.iterator)
+        assert await anext(iterator) == b"data: 1\n\n"
+        if ending == "reader stops":
+            await iterator.aclose()
+        else:
+            expected = {"failed": ValueError, "invalid event": TypeError}.get(ending, StopAsyncIteration)
+            with pytest.raises(expected):
+                await anext(iterator)
+        left = len(asyncio.all_tasks())
+        await response.aclose()
+        assert left == 1
+        assert len(tasks) == 2  # Closed once, even if the response is closed as well.
+        assert tasks[0] is tasks[1]
+
+    asyncio.run(asyncio.wait_for(main(), 5))
+
+
+@pytest.mark.parametrize("generator", [True, False])
+def test_an_event_source_that_is_not_read_to_its_end_cannot_block_shutdown(generator: bool) -> None:
+    closed: list[bool] = []
+    responses: list[EventSourceResponse] = []
+    errors: list[dict[str, Any]] = []
+
+    class Events:
+        def __aiter__(self) -> Self:
+            return self
+
+        async def __anext__(self) -> ServerSentEvent:
+            return ServerSentEvent(1)
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    async def events() -> AsyncIterator[ServerSentEvent]:
+        try:
+            while True:
+                yield ServerSentEvent(1)
+        finally:
+            closed.append(True)
+
+    async def main() -> None:
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, context: errors.append(context))
+        responses.append(EventSourceResponse(events() if generator else Events()))
+        async for _chunk in responses[0].iterator:
+            break
+
+    # In a thread, because a failure would hang the event loop where no timeout inside it can help.
+    thread = threading.Thread(target=lambda: asyncio.run(main()), daemon=True)
+    thread.start()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert closed == [True]
+    responses.clear()
+    gc.collect()
+    assert not errors
+
+
+def test_a_reader_can_be_cancelled_while_its_event_source_closes() -> None:
+    cancelled: list[bool] = []
+
+    class Events:
+        def __aiter__(self) -> Self:
+            return self
+
+        async def __anext__(self) -> ServerSentEvent:
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            try:
+                await asyncio.sleep(1)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+
+    async def main() -> None:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(anext(EventSourceResponse(Events()).iterator), 0.02)
+        assert cancelled == [True]
+        assert len(asyncio.all_tasks()) == 1
+
+    asyncio.run(asyncio.wait_for(main(), 5))
 
 
 @pytest.mark.parametrize(

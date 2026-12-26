@@ -1,8 +1,11 @@
 import json
 import logging
 import re
+import threading
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import chain
+from types import TracebackType
 from typing import Any, TextIO, override
 
 from ._otel import current_trace_ids
@@ -120,23 +123,88 @@ def release_traceback(exc: BaseException, *, chain: bool = True) -> None:
     An application may raise one object again and again. Python adds the frames of each time to it, so logging its traceback
     would take longer for every request. ``chain`` tells whether nothing else needs its causes either.
     """
-    BaseException.with_traceback(exc, None)  # Assigning the attribute fails for a frozen dataclass.
+    _drop_frames(exc)
     if chain:
         _release_reused_causes(exc)
 
 
-def was_answered(exc: BaseException) -> bool:
-    """Return whether an exception object was raised for an earlier request too, and hide the mark from the application."""
-    return exc.__dict__.pop(_ANSWERED, None) is not None
+@dataclass(slots=True)
+class _Use:
+    """How many requests answer an exception object right now."""
+
+    count: int
+    seen: TracebackType | None  # Its traceback when the latest of them caught it.
+    drop: bool = False
 
 
-def release_reused_traceback(exc: BaseException, *, reused: bool) -> None:
-    """Do the same for an exception that the application may still use, but only if it is ``reused`` for each request."""
-    if reused:
-        release_traceback(exc)
-    else:
-        _release_reused_causes(exc)
-    _mark_answered(exc)
+_uses: dict[int, _Use] = {}  # By ``id()``. Each AnsweredException keeps its objects alive for as long as they are in here.
+_uses_lock = threading.RLock()  # Dropping a frame can run destructors, which may get here again.
+
+
+class AnsweredException:
+    """An exception that a request is answering, whose handler and background tasks may still read its traceback.
+
+    Requests that overlap can raise the same object. Its frames are dropped when the last of them has finished. Until then each
+    one removes the frames of those before it, or a single slow client could make the traceback grow with every request.
+    """
+
+    __slots__ = ("_exc", "_held", "_reused")
+
+    def __init__(self, exc: BaseException) -> None:
+        self._exc = exc
+        # Whether it was raised for an earlier request too. This also hides the mark from the application.
+        self._reused = exc.__dict__.pop(_ANSWERED, None) is not None
+        self._held = [exc, *_causes(exc)]
+        with _uses_lock:
+            for item in self._held:
+                use = _uses.get(id(item))
+                if use is None:
+                    _uses[id(item)] = _Use(1, item.__traceback__)
+                else:
+                    use.count += 1
+                    _remove_seen_frames(item, use)
+
+    def release(self) -> None:
+        """Tell that this request needs the exception no more."""
+        with _uses_lock:
+            for item in self._held:
+                use = _uses[id(item)]
+                use.count -= 1
+                if not use.count:
+                    del _uses[id(item)]
+                    if use.drop:
+                        BaseException.with_traceback(item, None)
+            self._held = []
+
+    def finish(self) -> None:
+        """Release an exception that the application may keep, dropping its frames only if it is reused for each request."""
+        self.release()
+        if self._reused:
+            release_traceback(self._exc)
+        else:
+            _release_reused_causes(self._exc)
+        _mark_answered(self._exc)
+
+
+def _drop_frames(exc: BaseException) -> None:
+    """Drop the frames of an exception now, or once no request answers it any more."""
+    with _uses_lock:
+        use = _uses.get(id(exc))
+        if use is None:
+            BaseException.with_traceback(exc, None)  # Assigning the attribute fails for a frozen dataclass.
+        else:
+            use.drop = True
+
+
+def _remove_seen_frames(exc: BaseException, use: _Use) -> None:
+    """Cut off the frames of earlier requests, which follow those that Python added since."""
+    current = exc.__traceback__
+    if current is not use.seen:
+        while current is not None and current.tb_next is not use.seen:
+            current = current.tb_next
+        if current is not None:
+            current.tb_next = None
+    use.seen = exc.__traceback__
 
 
 def _mark_answered(exc: BaseException) -> None:
@@ -156,7 +224,7 @@ def _release_reused_causes(exc: BaseException) -> None:
         known = item.__dict__.get(_ANSWERED)
         # An application may also keep one exception and only name it as the cause of others. That adds no frames.
         if known is not None and _frame_count(item) > known:
-            BaseException.with_traceback(item, None)
+            _drop_frames(item)
         _mark_answered(item)
 
 
