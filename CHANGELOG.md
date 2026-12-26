@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-26
+
+### Upgrading from 0.12.0
+
+Review these behaviour changes before upgrading. The entries under Changed have the details:
+
+- Plain `def` handlers, dependencies, hooks, error handlers, and authentication code run in worker threads. Protect module-level
+  state that they change with a lock, do not share connections between threads, and use `async def` for code that needs the
+  running event loop.
+- `authorize()`, `Depends()`, and `Blueprint(backend=...)` in places where they protected nothing now stop the application from
+  starting. Run `flasgo check --deploy` to find them. It also fails without a `SECRET_KEY` now.
+- A permission function that returns a `Response`, an exception, or a `(body, status)` tuple now denies access. Return `False`,
+  or raise `HTTPException`.
+- An `async def` rate-limit `key_func`, `float("inf")` for the form, multipart, and `MAX_VALIDATION_*` limits, and settings of the
+  wrong type are refused.
+- Rate limits count an IPv6 client by its /64 network. While processes with 0.12 and 0.13 share a Redis database, a client can get
+  more than its quota.
+
 ### Added
 
 - `SYNC_WORKER_THREADS` (default `40`) limits how many requests in one app run synchronous code at the same time.

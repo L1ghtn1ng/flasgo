@@ -5,7 +5,7 @@ Flasgo is an async-first Python web framework designed as a hybrid of:
 - Flask ergonomics: decorator-based routing, minimal ceremony, quick iteration.
 - Django security defaults: CSRF protection, host validation, secure headers, signed sessions.
 
-The current framework release is `0.12.0`. See the [release notes and upgrade guidance](CHANGELOG.md#0120---2026-11-17).
+The current framework release is `0.13.0`. See the [release notes and upgrade guidance](CHANGELOG.md#0130---2026-12-26).
 
 ## Project goals
 
